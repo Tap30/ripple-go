@@ -20,6 +20,11 @@ func NewFileStorageAdapter(filepath string) adapters.StorageAdapter {
 	return &FileStorageAdapter{filepath: filepath}
 }
 
+// Init prepares the storage adapter.
+func (f *FileStorageAdapter) Init() error {
+	return nil
+}
+
 // Save persists events to a JSON file.
 func (f *FileStorageAdapter) Save(events []adapters.Event) error {
 	data, err := json.Marshal(events)

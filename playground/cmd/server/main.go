@@ -2,13 +2,13 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
 )
 
-const PORT = 3000
+const defaultPort = "3000"
 
 type EventsPayload struct {
 	Events []map[string]any `json:"events"`
@@ -30,9 +30,12 @@ func main() {
 			return
 		}
 
-		apiKey := r.URL.Query().Get("apiKey")
+		apiKey := r.Header.Get("X-API-Key")
 		if apiKey == "" {
 			apiKey = r.Header.Get("Authorization")
+		}
+		if apiKey == "" {
+			apiKey = r.URL.Query().Get("apiKey")
 		}
 
 		log.Printf("🔑 API Key: %s", apiKey)
@@ -77,7 +80,11 @@ func main() {
 		})
 	})
 
-	log.Printf("🚀 Event tracking server running at http://localhost:%d", PORT)
-	log.Printf("📍 Endpoint: http://localhost:%d/events", PORT)
-	log.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", PORT), nil))
+	port := os.Getenv("RIPPLE_PORT")
+	if port == "" {
+		port = defaultPort
+	}
+	log.Printf("🚀 Event tracking server running at http://localhost:%s", port)
+	log.Printf("📍 Endpoint: http://localhost:%s/events", port)
+	log.Fatal(http.ListenAndServe(":"+port, nil))
 }

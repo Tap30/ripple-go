@@ -104,6 +104,17 @@ one.
 The core team is monitoring for Pull Requests. We will review your Pull Request
 and either merge it, request changes to it, or close it with an explanation.
 
+## Documentation
+
+- [Design and API Contract](https://github.com/Tap30/ripple/blob/main/DESIGN_AND_CONTRACTS.md) -
+  The framework-agnostic design principles, architecture, and API contract for
+  every Ripple SDK.
+- [Event Specs](https://github.com/Tap30/ripple/blob/main/EVENT_SPECS.md) - The
+  typed events and shared payload types.
+- [Security](https://github.com/Tap30/ripple/blob/main/guides/SECURITY.md)
+- [Disaster Recovery](https://github.com/Tap30/ripple/blob/main/guides/DISASTER_RECOVERY.md)
+- [Performance Tuning](https://github.com/Tap30/ripple/blob/main/guides/PERFORMANCE_TUNING.md)
+
 ## Development Workflow
 
 ### Project Structure
@@ -146,11 +157,13 @@ Run all tests:
 go test ./...
 ```
 
-Run tests with coverage:
+Run tests with coverage, including the 100% gate used by CI:
 
 ```sh
-go test -cover ./...
+make test-cover-check
 ```
+
+Coverage must stay at 100%. Any exclusion must be justified inline and reviewed.
 
 Run tests in verbose mode:
 

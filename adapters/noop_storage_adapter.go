@@ -9,6 +9,11 @@ func NewNoOpStorageAdapter() *NoOpStorageAdapter {
 	return &NoOpStorageAdapter{}
 }
 
+// Init does nothing and always returns nil.
+func (n *NoOpStorageAdapter) Init() error {
+	return nil
+}
+
 // Save does nothing and always returns nil.
 func (n *NoOpStorageAdapter) Save(events []Event) error {
 	return nil

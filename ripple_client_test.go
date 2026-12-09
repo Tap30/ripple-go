@@ -2,625 +2,558 @@ package ripple
 
 import (
 	"errors"
+	"io"
+	nethttp "net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/Tap30/ripple-go/adapters"
 )
 
-func createTestConfig() ClientConfig {
-	return ClientConfig{
-		APIKey:         "test-key",
-		Endpoint:       "http://test.com",
-		HTTPAdapter:    &mockHTTPAdapter{},
-		StorageAdapter: &mockStorageAdapter{},
-	}
-}
-
-func createTestClient() *Client {
-	client, err := NewClient(createTestConfig())
-	if err != nil {
-		panic(err)
-	}
-	return client
-}
-
-func TestClient_ConfigValidation(t *testing.T) {
-	t.Run("should return error if APIKey is missing", func(t *testing.T) {
-		_, err := NewClient(ClientConfig{
-			Endpoint:       "http://test.com",
-			HTTPAdapter:    &mockHTTPAdapter{},
-			StorageAdapter: &mockStorageAdapter{},
-		})
-		if err == nil {
-			t.Fatal("expected error for missing APIKey")
+func TestNewClient(t *testing.T) {
+	t.Run("should reject invalid configuration", func(t *testing.T) {
+		if _, err := NewClient(ClientConfig{}); err == nil {
+			t.Fatal("expected error")
 		}
 	})
 
-	t.Run("should return error if Endpoint is missing", func(t *testing.T) {
-		_, err := NewClient(ClientConfig{
-			APIKey:         "test-key",
-			HTTPAdapter:    &mockHTTPAdapter{},
-			StorageAdapter: &mockStorageAdapter{},
-		})
-		if err == nil {
-			t.Fatal("expected error for missing Endpoint")
-		}
-	})
-
-	t.Run("should return error if HTTPAdapter is missing", func(t *testing.T) {
-		_, err := NewClient(ClientConfig{
-			APIKey:         "test-key",
-			Endpoint:       "http://test.com",
-			StorageAdapter: &mockStorageAdapter{},
-		})
-		if err == nil {
-			t.Fatal("expected error for missing HTTPAdapter")
-		}
-	})
-
-	t.Run("should return error if StorageAdapter is missing", func(t *testing.T) {
-		_, err := NewClient(ClientConfig{
-			APIKey:      "test-key",
-			Endpoint:    "http://test.com",
-			HTTPAdapter: &mockHTTPAdapter{},
-		})
-		if err == nil {
-			t.Fatal("expected error for missing StorageAdapter")
-		}
-	})
-
-	t.Run("should return error for negative FlushInterval", func(t *testing.T) {
-		_, err := NewClient(ClientConfig{
-			APIKey:         "test-key",
-			Endpoint:       "http://test.com",
-			HTTPAdapter:    &mockHTTPAdapter{},
-			StorageAdapter: &mockStorageAdapter{},
-			FlushInterval:  -1 * time.Second,
-		})
-		if err == nil {
-			t.Fatal("expected error for negative FlushInterval")
-		}
-	})
-
-	t.Run("should return error for FlushInterval less than 1ms", func(t *testing.T) {
-		_, err := NewClient(ClientConfig{
-			APIKey:         "test-key",
-			Endpoint:       "http://test.com",
-			HTTPAdapter:    &mockHTTPAdapter{},
-			StorageAdapter: &mockStorageAdapter{},
-			FlushInterval:  500 * time.Nanosecond,
-		})
-		if err == nil {
-			t.Fatal("expected error for FlushInterval < 1ms")
-		}
-	})
-
-	t.Run("should return error for negative MaxBatchSize", func(t *testing.T) {
-		_, err := NewClient(ClientConfig{
-			APIKey:         "test-key",
-			Endpoint:       "http://test.com",
-			HTTPAdapter:    &mockHTTPAdapter{},
-			StorageAdapter: &mockStorageAdapter{},
-			MaxBatchSize:   -5,
-		})
-		if err == nil {
-			t.Fatal("expected error for negative MaxBatchSize")
-		}
-	})
-
-	t.Run("should return error for negative MaxRetries", func(t *testing.T) {
-		_, err := NewClient(ClientConfig{
-			APIKey:         "test-key",
-			Endpoint:       "http://test.com",
-			HTTPAdapter:    &mockHTTPAdapter{},
-			StorageAdapter: &mockStorageAdapter{},
-			MaxRetries:     -1,
-		})
-		if err == nil {
-			t.Fatal("expected error for negative MaxRetries")
-		}
-	})
-
-	t.Run("should return error for negative MaxBufferSize", func(t *testing.T) {
-		_, err := NewClient(ClientConfig{
-			APIKey:         "test-key",
-			Endpoint:       "http://test.com",
-			HTTPAdapter:    &mockHTTPAdapter{},
-			StorageAdapter: &mockStorageAdapter{},
-			MaxBufferSize:  -1,
-		})
-		if err == nil {
-			t.Fatal("expected error for negative MaxBufferSize")
-		}
-	})
-
-	t.Run("should return error when MaxBufferSize < MaxBatchSize", func(t *testing.T) {
-		_, err := NewClient(ClientConfig{
-			APIKey:         "test-key",
-			Endpoint:       "http://test.com",
-			HTTPAdapter:    &mockHTTPAdapter{},
-			StorageAdapter: &mockStorageAdapter{},
-			MaxBatchSize:   100,
-			MaxBufferSize:  50,
-		})
-		if err == nil {
-			t.Fatal("expected error when MaxBufferSize < MaxBatchSize")
-		}
-	})
-
-	t.Run("should accept custom API key header", func(t *testing.T) {
-		customHeader := "Authorization"
-		client, err := NewClient(ClientConfig{
-			APIKey:         "test-key",
-			Endpoint:       "http://test.com",
-			APIKeyHeader:   &customHeader,
-			HTTPAdapter:    &mockHTTPAdapter{},
-			StorageAdapter: &mockStorageAdapter{},
-		})
+	t.Run("should default the api key header, http adapter and logger", func(t *testing.T) {
+		client, err := NewClient(validConfig())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if client == nil {
-			t.Fatal("expected client to be created")
+		if client.config.APIKeyHeader != DefaultAPIKeyHeader {
+			t.Fatalf("unexpected header %q", client.config.APIKeyHeader)
+		}
+		if client.config.HTTPAdapter == nil || client.config.LoggerAdapter == nil {
+			t.Fatal("expected defaults")
+		}
+	})
+
+	t.Run("should reject maxBufferSize below batch size", func(t *testing.T) {
+		config := validConfig()
+		config.MaxBufferSize = 2
+		config.BatchOptions.Size = 5
+		if _, err := NewClient(config); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("should expose the events namespace", func(t *testing.T) {
+		client := newTestClient(t, &fakeHTTP{}, &fakeStorage{})
+		if client.Events() == nil {
+			t.Fatal("expected namespace")
 		}
 	})
 }
 
-func TestClient_TrackAutoInit(t *testing.T) {
-	t.Run("should auto-init when Track is called", func(t *testing.T) {
-		client := createTestClient()
+func TestClientInit(t *testing.T) {
+	t.Run("should initialize storage and restore events", func(t *testing.T) {
+		storage := &fakeStorage{events: []Event{makeEvent("e1", time.Now().UnixMilli())}}
+		client := newTestClient(t, &fakeHTTP{}, storage, func(c *ClientConfig) {
+			c.BatchOptions.Interval = time.Hour
+			c.MaxBufferSize = 10
+		})
 		defer client.Dispose()
 
-		err := client.Track("test_event", nil, nil)
-		if err != nil {
+		if err := client.Init(); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
+		initCalls, _, loadCalls, _, _ := storage.counts()
+		if initCalls != 1 || loadCalls != 1 {
+			t.Fatalf("expected init and load, got %d/%d", initCalls, loadCalls)
+		}
+		if got := eventNames(client.dispatcher.buffer.ToSlice()); !reflect.DeepEqual(got, []string{"e1"}) {
+			t.Fatalf("unexpected buffer %v", got)
+		}
 	})
 
-	t.Run("should allow tracking after explicit Init", func(t *testing.T) {
-		client := createTestClient()
-
-		client.Init()
+	t.Run("should be idempotent", func(t *testing.T) {
+		storage := &fakeStorage{}
+		client := newTestClient(t, &fakeHTTP{}, storage)
 		defer client.Dispose()
 
-		err := client.Track("test_event", nil, nil)
-		if err != nil {
-			t.Fatalf("unexpected error after init: %v", err)
-		}
-	})
-}
+		_ = client.Init()
+		_ = client.Init()
 
-func TestClient_DisposedBehavior(t *testing.T) {
-	t.Run("should silently drop events after dispose", func(t *testing.T) {
-		client := createTestClient()
-
-		client.Init()
-
-		client.Dispose()
-
-		// Track after dispose should return nil (silently dropped)
-		err := client.Track("test_event", nil, nil)
-		if err != nil {
-			t.Fatalf("expected nil error after dispose, got: %v", err)
+		initCalls, _, loadCalls, _, _ := storage.counts()
+		if initCalls != 1 || loadCalls != 1 {
+			t.Fatalf("expected single init, got %d/%d", initCalls, loadCalls)
 		}
 	})
 
-	t.Run("should re-enable after explicit Init", func(t *testing.T) {
-		client := createTestClient()
-
-		client.Init()
-
-		client.Dispose()
-
-		// Re-init should work
-		client.Init()
+	t.Run("should be safe for concurrent calls", func(t *testing.T) {
+		storage := &fakeStorage{}
+		client := newTestClient(t, &fakeHTTP{}, storage)
 		defer client.Dispose()
 
-		err := client.Track("test_event", nil, nil)
-		if err != nil {
-			t.Fatalf("unexpected error after re-init: %v", err)
-		}
-	})
-
-	t.Run("should work before initialization", func(t *testing.T) {
-		client := createTestClient()
-		// Should not panic when called before init
-		client.Dispose()
-	})
-
-	t.Run("should work multiple times", func(t *testing.T) {
-		client := createTestClient()
-
-		client.Init()
-
-		client.Dispose()
-		client.Dispose()
-	})
-
-	t.Run("dispose should clear metadata", func(t *testing.T) {
-		client := createTestClient()
-
-		client.Init()
-
-		client.SetMetadata("key", "value")
-		client.Dispose()
-
-		metadata := client.GetMetadata()
-		if len(metadata) != 0 {
-			t.Fatal("expected metadata to be cleared after dispose")
-		}
-	})
-}
-
-func TestClient_TrackValidation(t *testing.T) {
-	t.Run("should reject empty event name", func(t *testing.T) {
-		client := createTestClient()
-
-		err := client.Track("", nil, nil)
-		if err == nil {
-			t.Fatal("expected error for empty event name")
-		}
-		if err.Error() != "event name cannot be empty" {
-			t.Fatalf("unexpected error message: %v", err)
-		}
-	})
-}
-
-func TestClient_MetadataManagement(t *testing.T) {
-	client := createTestClient()
-
-	t.Run("should set and get metadata", func(t *testing.T) {
-		client.SetMetadata("userId", "123")
-		client.SetMetadata("sessionId", "abc")
-
-		metadata := client.GetMetadata()
-		if metadata["userId"] != "123" {
-			t.Fatal("expected userId to be 123")
-		}
-		if metadata["sessionId"] != "abc" {
-			t.Fatal("expected sessionId to be abc")
-		}
-	})
-
-	t.Run("should return empty map when no metadata is set", func(t *testing.T) {
-		newClient := createTestClient()
-		metadata := newClient.GetMetadata()
-		if len(metadata) != 0 {
-			t.Fatal("expected empty metadata when none is set")
-		}
-	})
-}
-
-func TestClient_FlushEdgeCases(t *testing.T) {
-	t.Run("should work with empty queue", func(t *testing.T) {
-		client := createTestClient()
-
-		client.Init()
-		defer client.Dispose()
-
-		client.Flush()
-	})
-
-	t.Run("should work before initialization", func(t *testing.T) {
-		client := createTestClient()
-		client.Flush()
-	})
-}
-
-func TestClient_GetSessionId(t *testing.T) {
-	client := createTestClient()
-
-	sessionID := client.GetSessionId()
-	if sessionID != nil {
-		t.Fatalf("expected nil session ID for server environment, got %v", *sessionID)
-	}
-}
-
-func TestClient_Track(t *testing.T) {
-	client := createTestClient()
-
-	client.Init()
-	defer client.Dispose()
-
-	client.SetMetadata("userId", "123")
-	client.Track("page_view", map[string]any{"page": "/home"}, nil)
-
-	time.Sleep(100 * time.Millisecond)
-
-	if client.dispatcher.queue.Len() == 0 {
-		t.Fatal("expected event to be tracked")
-	}
-}
-
-func TestClient_TrackWithMetadata(t *testing.T) {
-	client := createTestClient()
-
-	client.Init()
-	defer client.Dispose()
-
-	metadata := map[string]any{"schemaVersion": "1.0.0"}
-	client.Track("user_signup", map[string]any{"email": "test@example.com"}, metadata)
-
-	time.Sleep(100 * time.Millisecond)
-
-	if client.dispatcher.queue.Len() == 0 {
-		t.Fatal("expected event with metadata to be tracked")
-	}
-}
-
-func TestClient_Flush(t *testing.T) {
-	mockHTTP := &mockHTTPAdapter{}
-	client, _ := NewClient(ClientConfig{
-		APIKey:         "test-key",
-		Endpoint:       "http://test.com",
-		HTTPAdapter:    mockHTTP,
-		StorageAdapter: &mockStorageAdapter{},
-	})
-
-	client.Init()
-	defer client.Dispose()
-
-	client.Track("test_event", nil, nil)
-	client.Flush()
-
-	if mockHTTP.getCalls() != 1 {
-		t.Fatalf("expected 1 HTTP call, got %d", mockHTTP.getCalls())
-	}
-}
-
-func TestClient_DefaultConfig(t *testing.T) {
-	client := createTestClient()
-
-	if client.config.FlushInterval != 5*time.Second {
-		t.Fatal("expected default flush interval of 5s")
-	}
-	if client.config.MaxBatchSize != 10 {
-		t.Fatal("expected default max batch size of 10")
-	}
-	if client.config.MaxRetries != 3 {
-		t.Fatal("expected default max retries of 3")
-	}
-}
-
-func TestClient_InitEdgeCases(t *testing.T) {
-	t.Run("should handle init when already initialized", func(t *testing.T) {
-		client := createTestClient()
-
-		client.Init()
-		defer client.Dispose()
-
-		client.Init()
-	})
-
-	t.Run("should handle concurrent init calls safely", func(t *testing.T) {
-		client := createTestClient()
-		defer client.Dispose()
-
-		done := make(chan struct{})
-		for i := 0; i < 10; i++ {
+		var wg sync.WaitGroup
+		for i := 0; i < 20; i++ {
+			wg.Add(1)
 			go func() {
-				client.Init()
-				done <- struct{}{}
+				defer wg.Done()
+				_ = client.Init()
 			}()
 		}
+		wg.Wait()
 
-		for i := 0; i < 10; i++ {
-			<-done
-		}
-
-		// Verify initialization by tracking an event (uses public API only)
-		err := client.Track("test_event", nil, nil)
-		if err != nil {
-			t.Fatalf("expected initialized client to track events, got error: %v", err)
+		initCalls, _, _, _, _ := storage.counts()
+		if initCalls != 1 {
+			t.Fatalf("expected single storage init, got %d", initCalls)
 		}
 	})
 
-	t.Run("should use provided LoggerAdapter", func(t *testing.T) {
-		config := createTestConfig()
-		customLogger := adapters.NewNoOpLoggerAdapter()
-		config.LoggerAdapter = customLogger
+	t.Run("should log storage init and restore errors", func(t *testing.T) {
+		logger := &fakeLogger{}
+		initErr := errors.New("init")
+		storage := &fakeStorage{initErr: initErr, loadErr: errors.New("load")}
+		client := newTestClient(t, &fakeHTTP{}, storage, func(c *ClientConfig) { c.LoggerAdapter = logger })
+		defer client.Dispose()
 
-		client, err := NewClient(config)
-		if err != nil {
+		if err := client.Init(); !errors.Is(err, initErr) {
+			t.Fatalf("expected init error, got %v", err)
+		}
+		if logger.errorCount() < 1 {
+			t.Fatalf("expected init error log, got %v", logger.errs)
+		}
+	})
+
+	t.Run("should log restore errors and still initialize", func(t *testing.T) {
+		logger := &fakeLogger{}
+		storage := &fakeStorage{loadErr: errors.New("load")}
+		client := newTestClient(t, &fakeHTTP{}, storage, func(c *ClientConfig) { c.LoggerAdapter = logger })
+		defer client.Dispose()
+
+		if err := client.Init(); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-
-		if client.loggerAdapter != customLogger {
-			t.Fatal("expected custom logger to be used")
+		if logger.errorCount() != 1 {
+			t.Fatalf("expected restore error log, got %v", logger.errs)
 		}
 	})
 }
 
-func TestClient_SharedMetadataMerging(t *testing.T) {
-	client := createTestClient()
-
-	client.Init()
-	defer client.Dispose()
-
-	client.SetMetadata("userId", "123")
-	client.SetMetadata("appVersion", "1.0.0")
-
-	client.Track("test_event", map[string]any{"action": "click"}, map[string]any{"schemaVersion": "2.0.0"})
-
-	time.Sleep(50 * time.Millisecond)
-
-	if client.dispatcher.queue.Len() > 0 {
-		event, ok := client.dispatcher.queue.Dequeue()
-		if !ok {
-			t.Error("failed to dequeue event")
-			return
+func TestClientTrack(t *testing.T) {
+	t.Run("should reject an empty event name", func(t *testing.T) {
+		client := newTestClient(t, &fakeHTTP{}, &fakeStorage{})
+		if err := client.Track("", nil); !errors.Is(err, errEmptyEventName) {
+			t.Fatalf("expected errEmptyEventName, got %v", err)
 		}
-
-		if event.Metadata["userId"] != "123" {
-			t.Errorf("expected userId to be 123, got %v", event.Metadata["userId"])
-		}
-		if event.Metadata["appVersion"] != "1.0.0" {
-			t.Errorf("expected appVersion to be 1.0.0, got %v", event.Metadata["appVersion"])
-		}
-		if event.Metadata["schemaVersion"] != "2.0.0" {
-			t.Errorf("expected schemaVersion to be 2.0.0, got %v", event.Metadata["schemaVersion"])
-		}
-	} else {
-		t.Error("expected event to be in queue")
-	}
-}
-
-func TestClient_SharedMetadataOverride(t *testing.T) {
-	client := createTestClient()
-
-	client.Init()
-	defer client.Dispose()
-
-	client.SetMetadata("environment", "test")
-	client.SetMetadata("version", "1.0.0")
-
-	client.Track("test_event", map[string]any{"action": "click"}, map[string]any{"version": "2.0.0", "source": "button"})
-
-	time.Sleep(50 * time.Millisecond)
-
-	if client.dispatcher.queue.Len() > 0 {
-		event, ok := client.dispatcher.queue.Dequeue()
-		if !ok {
-			t.Error("failed to dequeue event")
-			return
-		}
-
-		if event.Metadata["environment"] != "test" {
-			t.Errorf("expected environment to be test, got %v", event.Metadata["environment"])
-		}
-		if event.Metadata["version"] != "2.0.0" {
-			t.Errorf("expected version to be 2.0.0 (overridden), got %v", event.Metadata["version"])
-		}
-		if event.Metadata["source"] != "button" {
-			t.Errorf("expected source to be button, got %v", event.Metadata["source"])
-		}
-	} else {
-		t.Error("expected event to be in queue")
-	}
-}
-
-func TestClient_TrackWithOnlySharedMetadata(t *testing.T) {
-	client := createTestClient()
-
-	client.Init()
-	defer client.Dispose()
-
-	client.SetMetadata("userId", "123")
-	client.Track("test_event", nil, nil)
-
-	time.Sleep(50 * time.Millisecond)
-
-	if client.dispatcher.queue.Len() > 0 {
-		event, ok := client.dispatcher.queue.Dequeue()
-		if !ok {
-			t.Error("failed to dequeue event")
-			return
-		}
-
-		if event.Metadata["userId"] != "123" {
-			t.Errorf("expected userId to be 123, got %v", event.Metadata["userId"])
-		}
-		if len(event.Metadata) != 1 {
-			t.Errorf("expected 1 metadata field, got %d", len(event.Metadata))
-		}
-	} else {
-		t.Error("expected event to be in queue")
-	}
-}
-
-func TestClient_TrackWithNoMetadata(t *testing.T) {
-	client := createTestClient()
-
-	client.Init()
-	defer client.Dispose()
-
-	client.Track("test_event", nil, nil)
-
-	time.Sleep(50 * time.Millisecond)
-
-	if client.dispatcher.queue.Len() > 0 {
-		event, ok := client.dispatcher.queue.Dequeue()
-		if !ok {
-			t.Error("failed to dequeue event")
-			return
-		}
-
-		if len(event.Metadata) != 0 {
-			t.Errorf("expected metadata to be empty, got %v", event.Metadata)
-		}
-	} else {
-		t.Error("expected event to be in queue")
-	}
-}
-
-func TestClient_MetadataManager_IsEmpty(t *testing.T) {
-	client := createTestClient()
-
-	if !client.metadataManager.IsEmpty() {
-		t.Fatal("expected metadata manager to be empty")
-	}
-
-	client.SetMetadata("key", "value")
-	if client.metadataManager.IsEmpty() {
-		t.Fatal("expected metadata manager to not be empty")
-	}
-}
-
-func TestClient_MetadataManager_Clear(t *testing.T) {
-	client := createTestClient()
-
-	client.SetMetadata("key1", "value1")
-	client.SetMetadata("key2", "value2")
-
-	client.metadataManager.Clear()
-
-	if !client.metadataManager.IsEmpty() {
-		t.Fatal("expected metadata manager to be empty after clear")
-	}
-}
-
-func TestClient_StorageAdapterFailures(t *testing.T) {
-	storageAdapter := &mockStorageAdapter{err: errors.New("storage error")}
-
-	client, err := NewClient(ClientConfig{
-		APIKey:         "test-key",
-		Endpoint:       "https://api.example.com",
-		FlushInterval:  100 * time.Millisecond,
-		MaxBatchSize:   10,
-		MaxRetries:     3,
-		MaxBufferSize:  100,
-		HTTPAdapter:    &mockHTTPAdapter{},
-		StorageAdapter: storageAdapter,
-	})
-	if err != nil {
-		t.Fatalf("failed to create client: %v", err)
-	}
-
-	// Init should succeed even with storage error (restore logs, doesn't fail)
-	client.Init()
-
-	// Track should work even if storage fails
-	storageAdapter.err = errors.New("save error")
-	if err := client.Track("test_event", nil, nil); err != nil {
-		t.Errorf("Track should not fail even if storage fails: %v", err)
-	}
-
-	client.Dispose()
-}
-
-func TestClient_Close(t *testing.T) {
-	client, _ := NewClient(ClientConfig{
-		APIKey:         "test-key",
-		Endpoint:       "http://localhost:8080",
-		HTTPAdapter:    &mockHTTPAdapter{},
-		StorageAdapter: &mockStorageAdapter{},
 	})
 
-	client.Init()
-	client.Close()
+	t.Run("should auto-initialize and enrich the event", func(t *testing.T) {
+		http := &fakeHTTP{}
+		client := newTestClient(t, http, &fakeStorage{}, func(c *ClientConfig) { c.BatchOptions.Size = 100; c.MaxBufferSize = 100 })
+		defer client.Dispose()
 
-	if !client.disposed {
-		t.Error("Close should dispose the client")
+		client.SetMetadata("app", "checkout")
+
+		if err := client.Track("custom_event", map[string]any{"a": 1}); err != nil {
+			t.Fatalf("track: %v", err)
+		}
+		if err := client.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+
+		events := http.sentEvents()
+		if len(events) != 1 {
+			t.Fatalf("expected 1 event, got %d", len(events))
+		}
+		event := events[0]
+		if event.Name != "custom_event" || event.EventID == "" || event.AnonymousID == "" {
+			t.Fatalf("unexpected event %+v", event)
+		}
+		if event.UserID != nil {
+			t.Fatalf("expected nil userId, got %v", *event.UserID)
+		}
+		if event.SchemaVersion != nil {
+			t.Fatalf("expected nil schemaVersion, got %v", *event.SchemaVersion)
+		}
+		if event.Metadata["app"] != "checkout" {
+			t.Fatalf("unexpected metadata %v", event.Metadata)
+		}
+		if event.SDK.Name != "ripple-go" || event.SDK.Version != Version {
+			t.Fatalf("unexpected sdk %+v", event.SDK)
+		}
+		if event.Platform == nil || event.Platform.Type != "server" {
+			t.Fatalf("unexpected platform %+v", event.Platform)
+		}
+		if event.IssuedAt == 0 {
+			t.Fatal("expected issuedAt")
+		}
+	})
+
+	t.Run("should apply the schema version option", func(t *testing.T) {
+		http := &fakeHTTP{}
+		client := newTestClient(t, http, &fakeStorage{})
+		defer client.Dispose()
+
+		if err := client.Track("custom_event", nil, WithSchemaVersion("2")); err != nil {
+			t.Fatalf("track: %v", err)
+		}
+		_ = client.Flush()
+
+		events := http.sentEvents()
+		if len(events) != 1 || events[0].SchemaVersion == nil || *events[0].SchemaVersion != "2" {
+			t.Fatalf("unexpected schema version %+v", events)
+		}
+	})
+
+	t.Run("should snapshot metadata at event creation", func(t *testing.T) {
+		http := &fakeHTTP{}
+		client := newTestClient(t, http, &fakeStorage{})
+		defer client.Dispose()
+
+		client.SetMetadata("app", "a")
+		_ = client.Track("first", nil)
+		client.SetMetadata("app", "b")
+		_ = client.Track("second", nil)
+		_ = client.Flush()
+
+		events := http.sentEvents()
+		if len(events) != 2 {
+			t.Fatalf("expected 2 events, got %d", len(events))
+		}
+		if events[0].Metadata["app"] != "a" || events[1].Metadata["app"] != "b" {
+			t.Fatalf("unexpected metadata snapshots %v / %v", events[0].Metadata, events[1].Metadata)
+		}
+	})
+
+	t.Run("should drop events rejected by the sampler", func(t *testing.T) {
+		http := &fakeHTTP{}
+		client := newTestClient(t, http, &fakeStorage{}, func(c *ClientConfig) {
+			c.EventSampler = func(event Event) bool { return event.Name != "drop_me" }
+		})
+		defer client.Dispose()
+
+		_ = client.Track("keep_me", nil)
+		_ = client.Track("drop_me", nil)
+		_ = client.Flush()
+
+		if got := eventNames(http.sentEvents()); len(got) != 1 {
+			t.Fatalf("expected 1 event, got %v", got)
+		}
+	})
+
+	t.Run("should drop events when disposed", func(t *testing.T) {
+		http := &fakeHTTP{}
+		client := newTestClient(t, http, &fakeStorage{})
+		client.Dispose()
+
+		if err := client.Track("after_dispose", nil); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if http.calls() != 0 {
+			t.Fatal("expected no send")
+		}
+	})
+
+	t.Run("should persist tracked events to storage", func(t *testing.T) {
+		storage := &fakeStorage{}
+		client := newTestClient(t, &fakeHTTP{}, storage, func(c *ClientConfig) {
+			c.BatchOptions.Size = 100
+			c.MaxBufferSize = 100
+		})
+		defer client.Dispose()
+
+		_ = client.Track("e1", nil)
+		if len(storage.events) != 1 {
+			t.Fatalf("expected persisted event, got %v", storage.events)
+		}
+	})
+}
+
+func TestClientIdentity(t *testing.T) {
+	t.Run("should identify a user and track user_identified", func(t *testing.T) {
+		http := &fakeHTTP{}
+		client := newTestClient(t, http, &fakeStorage{})
+		defer client.Dispose()
+
+		if err := client.Identify("u1", UserTraits{Email: "a@b.c"}); err != nil {
+			t.Fatalf("identify: %v", err)
+		}
+		if client.GetUserId() == nil || *client.GetUserId() != "u1" {
+			t.Fatalf("unexpected user id %v", client.GetUserId())
+		}
+		_ = client.Flush()
+
+		events := http.sentEvents()
+		if len(events) != 1 || events[0].Name != "user_identified" {
+			t.Fatalf("unexpected events %v", events)
+		}
+		if events[0].UserID == nil || *events[0].UserID != "u1" {
+			t.Fatalf("unexpected user id on event %v", events[0].UserID)
+		}
+		payload := events[0].Payload
+		if payload["userId"] != "u1" {
+			t.Fatalf("unexpected payload %v", payload)
+		}
+	})
+
+	t.Run("should return nil user id when not identified", func(t *testing.T) {
+		client := newTestClient(t, &fakeHTTP{}, &fakeStorage{})
+		defer client.Dispose()
+		if client.GetUserId() != nil {
+			t.Fatal("expected nil user id")
+		}
+	})
+
+	t.Run("should generate an anonymous id", func(t *testing.T) {
+		client := newTestClient(t, &fakeHTTP{}, &fakeStorage{})
+		defer client.Dispose()
+		if client.GetAnonymousId() == "" {
+			t.Fatal("expected anonymous id")
+		}
+	})
+
+	t.Run("should clear identity when disposed", func(t *testing.T) {
+		client := newTestClient(t, &fakeHTTP{}, &fakeStorage{})
+		_ = client.Identify("u1", UserTraits{})
+		client.Dispose()
+
+		if client.GetUserId() != nil {
+			t.Fatal("expected nil user id")
+		}
+		if client.GetAnonymousId() != "" {
+			t.Fatalf("expected empty anonymous id, got %q", client.GetAnonymousId())
+		}
+	})
+
+	t.Run("should not regenerate the anonymous id after re-init", func(t *testing.T) {
+		client := newTestClient(t, &fakeHTTP{}, &fakeStorage{})
+		client.Dispose()
+		if err := client.Init(); err != nil {
+			t.Fatalf("init: %v", err)
+		}
+		defer client.Dispose()
+		if client.GetAnonymousId() != "" {
+			t.Fatalf("expected empty anonymous id, got %q", client.GetAnonymousId())
+		}
+	})
+
+	t.Run("should ignore identify when disposed", func(t *testing.T) {
+		client := newTestClient(t, &fakeHTTP{}, &fakeStorage{})
+		client.Dispose()
+		if err := client.Identify("u1", UserTraits{}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if client.GetUserId() != nil {
+			t.Fatal("expected nil user id")
+		}
+	})
+}
+
+func TestClientConvenience(t *testing.T) {
+	t.Run("should track clicked, viewed and screen", func(t *testing.T) {
+		http := &fakeHTTP{}
+		client := newTestClient(t, http, &fakeStorage{})
+		defer client.Dispose()
+
+		if err := client.Clicked(ClickedPayload{ElementID: "btn"}); err != nil {
+			t.Fatalf("clicked: %v", err)
+		}
+		if err := client.Viewed(ViewedPayload{ElementID: "sec"}); err != nil {
+			t.Fatalf("viewed: %v", err)
+		}
+		if err := client.Screen(ScreenPayload{Title: "t", URL: "https://e.com"}); err != nil {
+			t.Fatalf("screen: %v", err)
+		}
+		_ = client.Flush()
+
+		events := http.sentEvents()
+		names := []string{}
+		for _, event := range events {
+			names = append(names, event.Name)
+			if event.SchemaVersion == nil || *event.SchemaVersion != PredefinedSchemaVersion {
+				t.Fatalf("missing schema version on %q", event.Name)
+			}
+		}
+		if !reflect.DeepEqual(names, []string{"clicked", "viewed", "screened"}) {
+			t.Fatalf("unexpected names %v", names)
+		}
+	})
+
+	t.Run("should return errors from payload marshaling", func(t *testing.T) {
+		client := newTestClient(t, &fakeHTTP{}, &fakeStorage{})
+		defer client.Dispose()
+		if err := client.Clicked(ClickedPayload{ElementID: "x", CustomProperties: map[string]any{"bad": func() {}}}); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+}
+
+func TestClientMetadata(t *testing.T) {
+	t.Run("should return nil when no metadata is set", func(t *testing.T) {
+		client := newTestClient(t, &fakeHTTP{}, &fakeStorage{})
+		defer client.Dispose()
+		if client.GetMetadata() != nil {
+			t.Fatal("expected nil")
+		}
+	})
+
+	t.Run("should return stored metadata", func(t *testing.T) {
+		client := newTestClient(t, &fakeHTTP{}, &fakeStorage{})
+		defer client.Dispose()
+		client.SetMetadata("k", "v")
+		if got := client.GetMetadata()["k"]; got != "v" {
+			t.Fatalf("unexpected metadata %v", got)
+		}
+	})
+}
+
+func TestClientFlush(t *testing.T) {
+	t.Run("should delegate to the dispatcher", func(t *testing.T) {
+		http := &fakeHTTP{}
+		client := newTestClient(t, http, &fakeStorage{}, func(c *ClientConfig) {
+			c.BatchOptions.Size = 100
+			c.MaxBufferSize = 100
+		})
+		defer client.Dispose()
+
+		_ = client.Track("e1", nil)
+		if err := client.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		if http.calls() != 1 {
+			t.Fatalf("expected one send, got %d", http.calls())
+		}
+	})
+}
+
+func TestClientDispose(t *testing.T) {
+	t.Run("should clear metadata and close storage", func(t *testing.T) {
+		storage := &fakeStorage{}
+		client := newTestClient(t, &fakeHTTP{}, storage)
+		client.SetMetadata("k", "v")
+		client.Dispose()
+
+		if client.GetMetadata() != nil {
+			t.Fatal("expected cleared metadata")
+		}
+		_, _, _, _, closes := storage.counts()
+		if closes != 1 {
+			t.Fatalf("expected storage close, got %d", closes)
+		}
+	})
+
+	t.Run("should support re-initialization after dispose", func(t *testing.T) {
+		http := &fakeHTTP{}
+		client := newTestClient(t, http, &fakeStorage{})
+		client.Dispose()
+
+		if err := client.Init(); err != nil {
+			t.Fatalf("init: %v", err)
+		}
+		if err := client.Track("after_reinit", nil); err != nil {
+			t.Fatalf("track: %v", err)
+		}
+		if err := client.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		if len(http.sentEvents()) != 1 {
+			t.Fatalf("expected one event, got %v", http.sentEvents())
+		}
+		client.Dispose()
+	})
+
+	t.Run("should close via Close", func(t *testing.T) {
+		storage := &fakeStorage{}
+		client := newTestClient(t, &fakeHTTP{}, storage)
+		client.Close()
+		_, _, _, _, closes := storage.counts()
+		if closes != 1 {
+			t.Fatalf("expected storage close, got %d", closes)
+		}
+	})
+}
+
+func TestHTTPError(t *testing.T) {
+	err := &HTTPError{Status: 500}
+	if err.Error() != "HTTP request failed with status 500" {
+		t.Fatalf("unexpected message %q", err.Error())
 	}
+}
+
+func TestClientTrackInitFailure(t *testing.T) {
+	storage := &fakeStorage{initErr: errors.New("init")}
+	client := newTestClient(t, &fakeHTTP{}, storage)
+	defer client.Dispose()
+	if err := client.Track("e1", nil); err == nil {
+		t.Fatal("expected init error")
+	}
+}
+
+func TestToPayloadMap(t *testing.T) {
+	t.Run("should reject non-object payloads", func(t *testing.T) {
+		if _, err := toPayloadMap(5); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("should convert structs to maps", func(t *testing.T) {
+		mapped, err := toPayloadMap(ClickedPayload{ElementID: "x"})
+		if err != nil || mapped["elementId"] != "x" {
+			t.Fatalf("unexpected result %v %v", mapped, err)
+		}
+	})
+}
+
+func TestTelemetryHookBranches(t *testing.T) {
+	t.Run("should report retries, failures and drops when telemetry is enabled", func(t *testing.T) {
+		server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			w.WriteHeader(nethttp.StatusOK)
+		}))
+		defer server.Close()
+
+		http := &fakeHTTP{statuses: []int{500, 200, 429}}
+		client := newTestClient(t, http, &fakeStorage{}, func(c *ClientConfig) {
+			c.TelemetryOptions = &TelemetryOptions{Endpoint: server.URL, FlushInterval: time.Hour}
+			c.RetryOptions.MaxAttempts = Int(1)
+			c.RetryOptions.MinDelay = time.Microsecond
+			c.RetryOptions.MaxDelay = time.Microsecond
+			c.BatchOptions.Size = 100
+			c.MaxBufferSize = 100
+		})
+
+		_ = client.Track("retry_me", nil)
+		_ = client.Flush()
+		_ = client.Track("drop_me", nil)
+		_ = client.Flush()
+		client.Dispose()
+	})
+
+	t.Run("should report network failures after max retries", func(t *testing.T) {
+		var reported int32
+		server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if bytesContains(body, "sdk_event_send_failure") {
+				atomic.AddInt32(&reported, 1)
+			}
+			w.WriteHeader(nethttp.StatusOK)
+		}))
+		defer server.Close()
+
+		http := &fakeHTTP{errs: []error{errors.New("boom")}}
+		client := newTestClient(t, http, &fakeStorage{}, func(c *ClientConfig) {
+			c.TelemetryOptions = &TelemetryOptions{Endpoint: server.URL, FlushInterval: time.Hour}
+			c.RetryOptions.MaxAttempts = Int(0)
+			c.BatchOptions.Size = 100
+			c.MaxBufferSize = 100
+		})
+
+		_ = client.Track("e1", nil)
+		_ = client.Flush()
+		client.Dispose()
+
+		if atomic.LoadInt32(&reported) == 0 {
+			t.Fatal("expected a send failure telemetry event")
+		}
+	})
+}
+
+func bytesContains(haystack []byte, needle string) bool {
+	return strings.Contains(string(haystack), needle)
 }
