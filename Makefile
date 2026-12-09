@@ -1,6 +1,6 @@
 GO := go
 
-.PHONY: test test-cover fmt lint clean build check release-test release help
+.PHONY: test test-cover test-cover-check fmt lint clean build check release-test release help
 
 # Testing
 test:
@@ -10,6 +10,18 @@ test:
 test-cover:
 	@echo "Running tests with coverage..."
 	$(GO) test -cover ./...
+
+test-cover-check:
+	@echo "Running tests with coverage gate (100%)..."
+	$(GO) test -race -coverprofile=coverage.out -covermode=atomic ./... > /dev/null
+	@total=$$($(GO) tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/,"",$$3); print $$3}'); \
+	if [ "$$total" != "100.0" ]; then \
+		echo "Coverage is $$total%, required 100%"; \
+		$(GO) tool cover -func=coverage.out | awk '$$3 != "100.0%"'; \
+		exit 1; \
+	fi; \
+	echo "Coverage is 100%"
+	@rm -f coverage.out
 
 # Code quality
 fmt:
@@ -40,7 +52,7 @@ build:
 	$(GO) build ./...
 
 # CI checks (same as GitHub Actions)
-check: fmt-check lint test build
+check: fmt-check lint test build test-cover-check
 	@echo "All checks passed!"
 
 # Release management

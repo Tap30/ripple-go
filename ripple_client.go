@@ -1,200 +1,324 @@
 package ripple
 
 import (
+	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
-
-	"github.com/Tap30/ripple-go/adapters"
 )
 
-var (
-	// serverPlatform is a shared pointer used by all events.
-	serverPlatform = &Platform{Type: "server"}
-)
+// TrackOption customizes Track.
+type TrackOption func(*trackOptions)
 
-type Client struct {
-	config          ClientConfig
-	metadataManager *MetadataManager
-	dispatcher      *Dispatcher
-	loggerAdapter   LoggerAdapter
-	initialized     bool
-	disposed        bool
-	initMu          sync.Mutex
+type trackOptions struct {
+	schemaVersion *string
 }
 
-// NewClient creates a new Ripple client
-func NewClient(config ClientConfig) (*Client, error) {
-	// Validate required fields
-	if config.APIKey == "" {
-		return nil, errors.New("api key is required")
+// WithSchemaVersion sets the schema version of a tracked event.
+func WithSchemaVersion(version string) TrackOption {
+	return func(options *trackOptions) {
+		options.schemaVersion = &version
 	}
-	if config.Endpoint == "" {
-		return nil, errors.New("endpoint is required")
+}
+
+// Client is the public Ripple client facade.
+type Client struct {
+	config      ClientConfig
+	dispatcher  *Dispatcher
+	metadata    *MetadataManager
+	logger      LoggerAdapter
+	telemetry   *telemetryReporter
+	initOnce    *sync.Once
+	stateMu     sync.RWMutex
+	initialized bool
+	disposed    bool
+	anonymousID string
+	userID      *string
+	events      *EventsNamespace
+	platform    *Platform
+	sdkInfo     SdkInfo
+}
+
+var errEmptyEventName = errors.New("event name cannot be empty")
+
+// NewClient creates a new Ripple client.
+func NewClient(config ClientConfig) (*Client, error) {
+	if err := validateConfig(config); err != nil {
+		return nil, err
+	}
+
+	if config.APIKeyHeader == "" {
+		config.APIKeyHeader = DefaultAPIKeyHeader
 	}
 	if config.HTTPAdapter == nil {
-		return nil, errors.New("http adapter is required")
+		config.HTTPAdapter = NewDefaultHTTPClient()
 	}
-	if config.StorageAdapter == nil {
-		return nil, errors.New("storage adapter is required")
+	if config.LoggerAdapter == nil {
+		config.LoggerAdapter = NewDefaultLogger()
 	}
-
-	// Validate numeric config values
-	if config.FlushInterval < 0 || (config.FlushInterval > 0 && config.FlushInterval < time.Millisecond) {
-		return nil, errors.New("flush interval must be a positive duration")
-	}
-	if config.MaxBatchSize < 0 {
-		return nil, errors.New("max batch size must be a positive number")
-	}
-	if config.MaxRetries < 0 {
-		return nil, errors.New("max retries must be a non-negative number")
-	}
-	if config.MaxBufferSize < 0 {
-		return nil, errors.New("max buffer size must be a positive number")
-	}
-
-	// Set defaults
-	if config.FlushInterval == 0 {
-		config.FlushInterval = 5 * time.Second
-	}
-	if config.MaxBatchSize == 0 {
-		config.MaxBatchSize = 10
-	}
-	if config.MaxRetries == 0 {
-		config.MaxRetries = 3
-	}
-
-	apiKeyHeader := "X-API-Key"
-	if config.APIKeyHeader != nil {
-		apiKeyHeader = *config.APIKeyHeader
-	}
-
-	loggerAdapter := LoggerAdapter(adapters.NewPrintLoggerAdapter(adapters.LogLevelWarn))
-	if config.LoggerAdapter != nil {
-		loggerAdapter = config.LoggerAdapter
-	}
-
-	dispatcherConfig := DispatcherConfig{
-		APIKey:        config.APIKey,
-		APIKeyHeader:  apiKeyHeader,
-		Endpoint:      config.Endpoint,
-		FlushInterval: config.FlushInterval,
-		MaxBatchSize:  config.MaxBatchSize,
-		MaxRetries:    config.MaxRetries,
-		MaxBufferSize: config.MaxBufferSize,
-	}
-
-	// Validate buffer vs batch
-	if config.MaxBufferSize > 0 && config.MaxBufferSize < config.MaxBatchSize {
-		return nil, fmt.Errorf("max buffer size (%d) must be greater than or equal to max batch size (%d)", config.MaxBufferSize, config.MaxBatchSize)
-	}
-
-	dispatcher := NewDispatcher(dispatcherConfig, config.HTTPAdapter, config.StorageAdapter, loggerAdapter)
 
 	client := &Client{
-		config:          config,
-		metadataManager: NewMetadataManager(),
-		dispatcher:      dispatcher,
-		loggerAdapter:   loggerAdapter,
+		config:      config,
+		metadata:    NewMetadataManager(),
+		logger:      config.LoggerAdapter,
+		initOnce:    &sync.Once{},
+		anonymousID: GenerateID(),
+		platform:    ServerPlatform(),
+		sdkInfo:     SdkInfo{Name: "ripple-go", Version: Version},
 	}
+	client.events = &EventsNamespace{client: client, logger: client.logger}
+
+	hooks := safeHooks(config.Hooks)
+	if config.TelemetryOptions != nil && !config.TelemetryOptions.Disabled && config.TelemetryOptions.Endpoint != "" {
+		client.telemetry = newTelemetryReporter(*config.TelemetryOptions, telemetryContext{
+			APIKey:       config.APIKey,
+			APIKeyHeader: config.APIKeyHeader,
+			GetUserID:    client.GetUserId,
+			GetMetadata:  client.GetMetadata,
+			GetPlatform:  client.getPlatform,
+			GetSDK:       client.getSdkInfo,
+			GetAnonymous: client.GetAnonymousId,
+		})
+		hooks = withTelemetry(hooks, client.telemetry)
+	}
+
+	dispatcherConfig := resolveDispatcherConfig(config, client.logger, hooks)
+
+	dispatcher, err := NewDispatcher(dispatcherConfig, config.HTTPAdapter, config.StorageAdapter)
+	if err != nil {
+		return nil, err
+	}
+	client.dispatcher = dispatcher
 
 	return client, nil
 }
 
-func (c *Client) Init() {
-	c.initMu.Lock()
-	defer c.initMu.Unlock()
-
+// Init initializes the client and restores persisted events. It is idempotent
+// and safe for concurrent use.
+func (c *Client) Init() error {
+	c.stateMu.Lock()
 	if c.initialized {
-		return
+		c.stateMu.Unlock()
+		return nil
 	}
+	once := c.initOnce
+	c.stateMu.Unlock()
 
-	c.dispatcher.Restore()
-	c.disposed = false
+	var err error
+	once.Do(func() {
+		err = c.initialize()
+	})
+	return err
+}
+
+func (c *Client) initialize() error {
+	if err := c.config.StorageAdapter.Init(); err != nil {
+		c.logger.Error("Failed to initialize storage adapter")
+		return err
+	}
+	// Restore logs its own failures and never prevents initialization.
+	_ = c.dispatcher.Restore()
+
+	c.stateMu.Lock()
 	c.initialized = true
-	c.loggerAdapter.Info("Client initialized successfully")
-}
-
-func (c *Client) SetMetadata(key string, value any) {
-	c.metadataManager.Set(key, value)
-}
-
-func (c *Client) GetMetadata() map[string]any {
-	return c.metadataManager.GetAll()
-}
-
-func (c *Client) GetSessionId() *string {
+	c.disposed = false
+	c.stateMu.Unlock()
 	return nil
 }
 
-// Track tracks an event with optional payload and metadata.
-// Automatically initializes the client if not already initialized.
-// If the client is disposed, events are silently dropped.
+// Track records an event.
 //
-// Parameters:
-//   - name: Event name/identifier (required, cannot be empty)
-//   - payload: Event data payload (optional, pass nil if not needed)
-//   - metadata: Event-specific metadata (optional, pass nil if not needed)
-func (c *Client) Track(name string, payload, metadata map[string]any) error {
+// An empty name returns an error. Events tracked after Dispose are dropped.
+// Track auto-initializes the client when needed.
+func (c *Client) Track(name string, payload map[string]any, opts ...TrackOption) error {
 	if name == "" {
-		return errors.New("event name cannot be empty")
+		return errEmptyEventName
 	}
 
-	if c.disposed {
-		c.loggerAdapter.Warn("Cannot track event: Client has been disposed")
+	if c.isDisposed() {
+		c.logger.Warn("Cannot track event: Client has been disposed")
 		return nil
 	}
 
-	c.Init()
-
-	// Merge shared metadata with event-specific metadata
-	eventMetadata := c.metadataManager.GetAll()
-	if len(metadata) > 0 {
-		if len(eventMetadata) == 0 {
-			eventMetadata = metadata
-		} else {
-			for k, v := range metadata {
-				eventMetadata[k] = v
-			}
-		}
+	if err := c.Init(); err != nil {
+		return err
 	}
 
-	event := Event{
-		Name:      name,
-		Payload:   payload,
-		Metadata:  eventMetadata,
-		IssuedAt:  time.Now().UnixMilli(),
-		SessionID: nil,
-		Platform:  serverPlatform,
+	options := trackOptions{}
+	for _, opt := range opts {
+		opt(&options)
 	}
 
-	c.loggerAdapter.Debug("Tracking event: %s", name)
+	event := c.buildEvent(name, payload, options.schemaVersion)
+
+	if c.config.EventSampler != nil && !c.config.EventSampler(event) {
+		return nil
+	}
+
 	c.dispatcher.Enqueue(event)
 	return nil
 }
 
-func (c *Client) Flush() {
-	if !c.initialized {
-		c.loggerAdapter.Warn("Flush called before initialization")
-		return
+func (c *Client) buildEvent(name string, payload map[string]any, schemaVersion *string) Event {
+	return Event{
+		Name:          name,
+		Payload:       payload,
+		Metadata:      c.metadata.GetAll(),
+		Platform:      c.platform,
+		SDK:           c.sdkInfo,
+		IssuedAt:      time.Now().UnixMilli(),
+		AnonymousID:   c.GetAnonymousId(),
+		EventID:       GenerateID(),
+		SchemaVersion: schemaVersion,
+		UserID:        c.GetUserId(),
 	}
-
-	c.loggerAdapter.Debug("Flushing events")
-	c.dispatcher.Flush()
 }
 
-// Dispose cleans up resources. Matches TS dispose() behavior:
-// aborts retries, clears queue, clears metadata, resets state.
+// SetMetadata sets a metadata value attached to all subsequent events.
+func (c *Client) SetMetadata(key string, value any) {
+	c.metadata.Set(key, value)
+}
+
+// GetMetadata returns all metadata, or nil when none is set.
+func (c *Client) GetMetadata() map[string]any {
+	return c.metadata.GetAll()
+}
+
+// GetAnonymousId returns the anonymous ID.
+func (c *Client) GetAnonymousId() string {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.anonymousID
+}
+
+// GetUserId returns the current user ID, or nil when not identified.
+func (c *Client) GetUserId() *string {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.userID
+}
+
+// Identify associates a user ID and tracks a user_identified event.
+func (c *Client) Identify(userID string, traits UserTraits) error {
+	if c.isDisposed() {
+		c.logger.Warn("Cannot track event: Client has been disposed")
+		return nil
+	}
+
+	c.stateMu.Lock()
+	c.userID = &userID
+	c.stateMu.Unlock()
+
+	return c.trackPredefined("user_identified", UserIdentifiedPayload{UserID: userID, Traits: traits})
+}
+
+// Clicked tracks a click event.
+func (c *Client) Clicked(payload ClickedPayload) error {
+	return c.trackPredefined("clicked", payload)
+}
+
+// Viewed tracks a view event.
+func (c *Client) Viewed(payload ViewedPayload) error {
+	return c.trackPredefined("viewed", payload)
+}
+
+// Screen tracks a screen view event.
+func (c *Client) Screen(payload ScreenPayload) error {
+	return c.trackPredefined("screened", payload)
+}
+
+func (c *Client) trackPredefined(name string, payload any) error {
+	mapped, err := toPayloadMap(payload)
+	if err != nil {
+		c.logger.Error("Failed to marshal event payload")
+		return err
+	}
+	return c.Track(name, mapped, WithSchemaVersion(PredefinedSchemaVersion))
+}
+
+func toPayloadMap(payload any) (map[string]any, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// Flush immediately sends all queued events.
+func (c *Client) Flush() error {
+	return c.dispatcher.Flush()
+}
+
+// Dispose releases resources and resets the client. Init may be called again
+// afterwards. The anonymous ID is cleared and not regenerated.
 func (c *Client) Dispose() {
+	if c.telemetry != nil {
+		c.telemetry.dispose()
+	}
 	c.dispatcher.Dispose()
-	c.metadataManager.Clear()
+	c.metadata.Clear()
+
+	c.stateMu.Lock()
+	c.userID = nil
 	c.disposed = true
+	c.anonymousID = ""
 	c.initialized = false
-	c.loggerAdapter.Info("Client disposed")
+	c.initOnce = &sync.Once{}
+	c.stateMu.Unlock()
 }
 
 // Close is an alias for Dispose for idiomatic Go cleanup.
 func (c *Client) Close() {
 	c.Dispose()
+}
+
+// Events returns the typed namespace for predefined CDP events.
+func (c *Client) Events() *EventsNamespace {
+	return c.events
+}
+
+func (c *Client) isDisposed() bool {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.disposed
+}
+
+func (c *Client) getPlatform() *Platform {
+	return c.platform
+}
+
+func (c *Client) getSdkInfo() SdkInfo {
+	return c.sdkInfo
+}
+
+func withTelemetry(hooks TelemetryHooks, reporter *telemetryReporter) TelemetryHooks {
+	return TelemetryHooks{
+		OnFlush: func(info FlushInfo) {
+			reporter.report("sdk_event_flush", info)
+			hooks.OnFlush(info)
+		},
+		OnSendSuccess: func(info SendSuccessInfo) {
+			reporter.report("sdk_event_send_success", info)
+			hooks.OnSendSuccess(info)
+		},
+		OnSendFailure: func(info SendFailureInfo) {
+			reporter.report("sdk_event_send_failure", info)
+			hooks.OnSendFailure(info)
+		},
+		OnRetry: func(info RetryInfo) {
+			reporter.report("sdk_event_retry", info)
+			hooks.OnRetry(info)
+		},
+		OnDrop: func(info DropInfo) {
+			reporter.report("sdk_event_drop", info)
+			hooks.OnDrop(info)
+		},
+		OnEnqueue: func(info EnqueueInfo) {
+			hooks.OnEnqueue(info)
+		},
+	}
 }

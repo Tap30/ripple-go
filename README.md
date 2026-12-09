@@ -1,336 +1,240 @@
-<div align="center">
+# Ripple Go SDK
 
-<img width="64" height="64" alt="Ripple Logo" src="https://raw.githubusercontent.com/Tap30/ripple/refs/heads/main/ripple-logo.png" />
+A high-performance, fault-tolerant event tracking SDK for Go services.
 
-# Ripple | Go
+Ripple is the Tap30 event tracking system. This module implements the shared
+Ripple contract for server-side Go applications: reliable delivery, batching,
+retries with exponential backoff, persistence, typed predefined CDP events, and
+telemetry hooks.
 
-</div>
+## Documentation
 
-<div align="center">
-
-A high-performance, scalable, and fault-tolerant event tracking Go SDK
-for server-side applications.
-
-</div>
-
-<hr />
-
-## Features
-
-- **Zero Runtime Dependencies** – Built entirely with Go standard library
-- **Thread-Safe** – Concurrent event tracking with mutex protection
-- **Auto-Initialization** – `Track()` automatically calls `Init()` if not yet initialized
-- **Disposal Tracking** – Disposed clients silently drop events; explicit `Init()` re-enables
-- **Automatic Batching** – Efficient event grouping with dynamic rebatching for optimal network usage
-- **One-Shot Timer** – Flush timer fires once per scheduling cycle, not on a repeating interval
-- **Smart Retry Logic** – Intelligent retry behavior based on HTTP status codes:
-  - **2xx (Success)**: Clear storage, no retry
-  - **4xx (Client Error)**: Drop events, no retry (prevents infinite loops)
-  - **5xx (Server Error)**: Retry with exponential backoff, re-queue on max retries
-  - **Network Errors**: Retry with exponential backoff, re-queue on max retries
-- **Retry Cancellation** – `Dispose()` aborts in-flight retries via context cancellation
-- **Event Persistence** – Disk-backed storage for reliability
-- **Pluggable Adapters** – Custom HTTP and storage implementations
+- [Design and API Contract](https://github.com/Tap30/ripple/blob/main/DESIGN_AND_CONTRACTS.md) -
+  The framework-agnostic design principles, architecture, and API contract for
+  every Ripple SDK.
+- [Event Specs](https://github.com/Tap30/ripple/blob/main/EVENT_SPECS.md) - The
+  typed events and shared payload types.
+- [Security](https://github.com/Tap30/ripple/blob/main/guides/SECURITY.md),
+  [Disaster Recovery](https://github.com/Tap30/ripple/blob/main/guides/DISASTER_RECOVERY.md),
+  [Performance Tuning](https://github.com/Tap30/ripple/blob/main/guides/PERFORMANCE_TUNING.md)
+- [Agent Guide](AGENTS.md) - Layout, commands, and conventions for working on
+  this SDK.
 
 ## Installation
 
-```bash
-go get github.com/Tap30/ripple-go@latest
-```
-
-Or install a specific version:
-
-```bash
-go get github.com/Tap30/ripple-go@v0.0.1
+```sh
+go get github.com/Tap30/ripple-go
 ```
 
 ## Quick Start
-
-### Basic Usage
 
 ```go
 package main
 
 import (
-    ripple "github.com/Tap30/ripple-go"
-    "github.com/Tap30/ripple-go/adapters"
+	"time"
+
+	ripple "github.com/Tap30/ripple-go"
+	"github.com/Tap30/ripple-go/adapters"
 )
 
 func main() {
-    client, err := ripple.NewClient(ripple.ClientConfig{
-        APIKey:         "your-api-key",
-        Endpoint:       "https://api.example.com/events",
-        HTTPAdapter:    adapters.NewNetHTTPAdapter(),
-        StorageAdapter: adapters.NewNoOpStorageAdapter(),
-    })
-    if err != nil {
-        panic(err)
-    }
-    defer client.Dispose()
+	client, err := ripple.NewClient(ripple.ClientConfig{
+		APIKey:         "your-api-key",
+		Endpoint:       "https://api.example.com/events",
+		StorageAdapter: adapters.NewNoOpStorageAdapter(),
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer client.Dispose()
 
-    // Set global metadata
-    client.SetMetadata("userId", "123")
-    client.SetMetadata("appVersion", "1.0.0")
+	if err := client.Init(); err != nil {
+		panic(err)
+	}
 
-    // Track events (auto-initializes on first call)
-    client.Track("page_view", map[string]any{
-        "page": "/home",
-    }, nil)
+	client.SetMetadata("app", "checkout")
 
-    // Track with event-specific metadata
-    client.Track("user_action", map[string]any{
-        "button": "submit",
-    }, map[string]any{
-        "schemaVersion": "1.0.0",
-    })
+	_ = client.Identify("user-1", ripple.UserTraits{Email: "user@example.com"})
+	_ = client.Clicked(ripple.ClickedPayload{ElementID: "checkout_button"})
+	_ = client.Track("checkout_started", map[string]any{"step": 1})
 
-    // Manually flush
-    client.Flush()
+	_ = client.Events().ProductViewed(ripple.ProductViewedPayload{
+		Product: ripple.Product{
+			ProductID: "sku-1",
+			Price:     ripple.Money{Amount: 19.99, Currency: "USD"},
+		},
+	})
+
+	_ = client.Flush()
+	_ = time.Second
 }
 ```
 
 ## Configuration
 
-```go
-type ClientConfig struct {
-    APIKey         string         // Required: API authentication key
-    Endpoint       string         // Required: Event collection endpoint
-    APIKeyHeader   *string        // Optional: Header name for API key (default: "X-API-Key")
-    FlushInterval  time.Duration  // Optional: Default 5s
-    MaxBatchSize   int            // Optional: Default 10
-    MaxRetries     int            // Optional: Default 3
-    MaxBufferSize  int            // Optional: Max events in storage (0 = unlimited)
-    HTTPAdapter    HTTPAdapter    // Required: Custom HTTP adapter
-    StorageAdapter StorageAdapter // Required: Custom storage adapter
-    LoggerAdapter  LoggerAdapter  // Optional: Custom logger adapter
-}
-```
+`ClientConfig` fields. Zero values select the default; negative values are
+rejected by `NewClient`.
 
-Configuration validation:
+| Field | Default | Description |
+| :--- | :--- | :--- |
+| `APIKey` | required | API authentication key. |
+| `Endpoint` | required | HTTPS endpoint of the Ripple API. |
+| `APIKeyHeader` | `"X-API-Key"` | Header used to send the API key. |
+| `BatchOptions.Interval` | `10s` | Auto-flush interval. |
+| `BatchOptions.Size` | `10` | Events per batch; reaching it triggers a flush. |
+| `BatchOptions.MaxPayloadSize` | `65536` | Max serialized bytes per batch. |
+| `RetryOptions.MaxAttempts` | `3` (`nil`) | Retry attempts. `ripple.Int(0)` disables retries. |
+| `RetryOptions.MinDelay` | `1s` | Delay before the first retry. |
+| `RetryOptions.MaxDelay` | `360s` | Backoff cap. |
+| `RetryOptions.BackoffFactor` | `2` | Exponential backoff multiplier. |
+| `MaxBufferSize` | `50` | Max events held; oldest are evicted (FIFO). Must be `>= BatchOptions.Size`. |
+| `EventTTL` | disabled | Drop events older than this at flush time. |
+| `HTTPAdapter` | built-in `HTTPClient` | Transport implementation. |
+| `StorageAdapter` | required | Persistence implementation. |
+| `LoggerAdapter` | `ConsoleLoggerAdapter(WARN)` | Internal logging. |
+| `EventSampler` | keep all | `func(Event) bool`; return `false` to drop. |
+| `Hooks` | none | Telemetry hooks (see below). |
+| `TelemetryOptions` | none | Automatic telemetry reporting. |
 
-- `FlushInterval` must be positive if provided
-- `MaxBatchSize` must be positive if provided
-- `MaxRetries` must be non-negative if provided
-- `MaxBufferSize` must be positive if provided, and >= `MaxBatchSize`
+### MaxBufferSize vs BatchOptions.Size
 
-### Understanding `MaxBatchSize` vs `MaxBufferSize`
-
-**`MaxBatchSize` (default: 10)** - Controls **when** events are sent
-
-- Triggers immediate flush when queue reaches this size
-- Determines how many events are sent in each HTTP request
-
-**`MaxBufferSize` (default: 0 = unlimited)** - Controls **how many** events are stored
-
-- Limits total events persisted to storage
-- When limit is reached, oldest events are dropped (FIFO eviction)
-- Must be >= `MaxBatchSize` (returns error otherwise)
+`MaxBufferSize` must be greater than or equal to `BatchOptions.Size`. Otherwise
+the batch size is never reached, events accumulate until evicted, and data is
+lost without warning.
 
 ## API
 
-### Client Methods
+### `NewClient(config ClientConfig) (*Client, error)`
 
-#### `Init()`
+Validates configuration and prepares the client. It does not touch storage;
+`Init` does.
 
-Initializes the client and restores persisted events. Uses double-checked locking for thread safety. Resets the disposed state, so calling `Init()` after `Dispose()` re-enables the client.
+### `Init() error`
 
-Note: `Track()` automatically calls `Init()`, so explicit initialization is optional.
+Initializes storage (`StorageAdapter.Init`), restores persisted events, and is
+idempotent and safe for concurrent use. `Track` calls it automatically. After
+`Dispose`, `Init` starts a fresh lifecycle.
 
-#### `Track(name string, payload map[string]any, metadata map[string]any) error`
+### `Track(name string, payload map[string]any, opts ...TrackOption) error`
 
-Tracks an event with optional payload and metadata.
+Creates and enqueues an event. The payload and metadata are optional. Use
+`ripple.WithSchemaVersion("1")` to tag a custom event. An empty name returns an
+error; events tracked after `Dispose` are dropped with a warning.
 
-Parameters:
+### `Identify(userID string, traits UserTraits) error`
 
-- `name` - Event name/identifier (required, cannot be empty)
-- `payload` - Event data payload (optional, pass `nil` if not needed)
-- `metadata` - Event-specific metadata (optional, pass `nil` if not needed)
+Stores the user ID for all subsequent events and tracks `user_identified` with
+the traits.
 
-Usage examples:
+### `GetAnonymousId() string` / `GetUserId() *string`
 
-- `Track("page_view", nil, nil)` - Simple event tracking
-- `Track("click", map[string]any{"button": "submit"}, nil)` - Event with payload
-- `Track("purchase", payload, map[string]any{"version": "1.0"})` - Event with payload and metadata
+Return the anonymous ID (generated when the client is constructed) and the
+identified user ID (`nil` when not identified). `Dispose` clears both.
 
-If the client is disposed, events are silently dropped (returns nil). Otherwise, auto-calls `Init()` if not yet initialized.
+### `SetMetadata(key string, value any)` / `GetMetadata() map[string]any`
 
-#### `SetMetadata(key string, value any)`
+Manage metadata attached to every subsequent event. `GetMetadata` returns `nil`
+when nothing is set.
 
-Sets a metadata value that will be attached to all subsequent events.
+### `Clicked`, `Viewed`, `Screen`
 
-#### `GetMetadata() map[string]any`
+Convenience methods for `clicked`, `viewed`, and `screened` events.
 
-Returns a copy of all stored metadata. Returns empty map if no metadata is set.
+### `Events() *EventsNamespace`
 
-#### `GetSessionId() *string`
+Typed methods for every predefined CDP event, for example
+`client.Events().OrderCompleted(...)`. Each attaches schema version `"1"`.
 
-Returns `nil` for server environments.
+### `Flush() error`
 
-#### `Flush()`
+Sends all queued events immediately. Flushes are serialized; expired events are
+dropped first.
 
-Manually triggers a flush of all queued events.
+### `Dispose()` / `Close()`
 
-#### `Dispose()`
+Aborts retries, stops timers, clears the buffer, closes storage, clears metadata
+and identity, and releases locks. The client can be initialized again.
 
-Cleans up resources: aborts in-flight retries, clears queue, clears metadata, resets state. Does NOT flush events. Call `Flush()` before `Dispose()` if you want to send remaining events.
+## Delivery Behavior
 
-#### `Close()`
+- Events are sent in FIFO order in batches limited by count and payload size.
+- `2xx` persists the remaining buffer. `4xx` (including `429`) drops the batch
+  without retry. `5xx` and network errors retry with exponential backoff and
+  jitter, then re-queue `[...failed, ...buffer]` in order.
+- Expired events (`EventTTL`) are dropped at flush time.
+- `MaxBufferSize` evicts the oldest events when full.
 
-Alias for `Dispose()`.
-
-## Advanced Usage
-
-### Custom HTTP Adapter
-
-Implement the `HTTPAdapter` interface to use custom HTTP clients:
+## Telemetry Hooks
 
 ```go
-import (
-    "context"
-    "github.com/Tap30/ripple-go/adapters"
-)
+ripple.TelemetryHooks{
+	OnFlush:       func(info ripple.FlushInfo) {},
+	OnSendSuccess: func(info ripple.SendSuccessInfo) {},
+	OnSendFailure: func(info ripple.SendFailureInfo) {},
+	OnRetry:       func(info ripple.RetryInfo) {},
+	OnDrop:        func(info ripple.DropInfo) {},
+	OnEnqueue:     func(info ripple.EnqueueInfo) {},
+}
+```
 
-type MyHTTPAdapter struct{}
+Hooks are fire-and-forget; a panicking hook never affects delivery.
 
-func (a *MyHTTPAdapter) Send(endpoint string, events []adapters.Event, headers map[string]string) (*adapters.HTTPResponse, error) {
-    return a.SendWithContext(context.Background(), endpoint, events, headers)
+`TelemetryOptions{Endpoint: "https://..."}` enables automatic SDK metric
+reporting (`sdk_event_*` events) every `FlushInterval` (default `10s`).
+
+## Adapters
+
+```go
+type HTTPAdapter interface {
+	Send(ctx context.Context, req HTTPAdapterContext) (*HTTPResponse, error)
 }
 
-func (a *MyHTTPAdapter) SendWithContext(ctx context.Context, endpoint string, events []adapters.Event, headers map[string]string) (*adapters.HTTPResponse, error) {
-    // custom HTTP logic
-    return &adapters.HTTPResponse{Status: 200}, nil
+type StorageAdapter interface {
+	Init() error
+	Save(events []Event) error
+	Load() ([]Event, error)
+	Clear() error
+	Close() error
 }
 ```
 
-### Custom Storage Adapter
+Implement these to use a custom transport or storage backend. Return
+`*StorageQuotaExceededError` when storage drops events due to quota; the SDK logs
+it as a warning.
 
-```go
-import "github.com/Tap30/ripple-go/adapters"
+## Breaking Changes From v1
 
-type RedisStorage struct{}
+- `Track` no longer takes per-event metadata; use `SetMetadata`.
+- `GetSessionId` was removed; use `GetAnonymousId` and `GetUserId`.
+- Flat batching/retry fields moved into `BatchOptions` and `RetryOptions`.
+- `HTTPAdapter.Send` now takes a context and `HTTPAdapterContext`.
+- `StorageAdapter` requires `Init`.
+- `ClientConfig` requires an HTTPS endpoint and a non-zero `MaxBufferSize`
+  (defaults to `50`).
 
-func (r *RedisStorage) Save(events []adapters.Event) error { return nil }
-func (r *RedisStorage) Load() ([]adapters.Event, error)    { return nil, nil }
-func (r *RedisStorage) Clear() error                       { return nil }
+## Playground
+
+A two-process demo lives in `playground/`:
+
+```sh
+cd playground
+make server   # listens on http://localhost:3000/events
+make client   # interactive menu in another terminal
 ```
 
-### Graceful Shutdown
-
-```go
-sigChan := make(chan os.Signal, 1)
-signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGINT)
-
-go func() {
-    <-sigChan
-    client.Flush()
-    client.Dispose()
-    os.Exit(0)
-}()
-```
-
-## Logger Adapters
-
-| Adapter                | Output | Configurable | Use Case                    |
-| ---------------------- | ------ | ------------ | --------------------------- |
-| **PrintLoggerAdapter** | Stdout | Yes          | Development and debugging   |
-| **NoOpLoggerAdapter**  | None   | No           | Production (silent logging) |
-
-### Log Levels
-
-- `DEBUG`: Detailed debugging information
-- `INFO`: General information messages
-- `WARN`: Warning messages (default level)
-- `ERROR`: Error messages
-- `NONE`: No logging output
-
-```go
-import "github.com/Tap30/ripple-go/adapters"
-
-client, err := ripple.NewClient(ripple.ClientConfig{
-    // ... other config
-    LoggerAdapter: adapters.NewPrintLoggerAdapter(adapters.LogLevelDebug),
-})
-```
-
-## Storage Adapters
-
-| Adapter                | Capacity  | Persistence | Use Case                          |
-| ---------------------- | --------- | ----------- | --------------------------------- |
-| **NoOpStorageAdapter** | N/A       | None        | Default, no persistence           |
-| Adapter                | Capacity  | Persistence | Use Case                          |
-| ---------------------- | --------- | ----------- | --------------------------------- |
-| **NoOpStorageAdapter** | N/A       | None        | Default, no persistence           |
-
-```go
-import "github.com/Tap30/ripple-go/adapters"
-
-// No persistence (default)
-storage := adapters.NewNoOpStorageAdapter()
-```
-
-For custom storage implementations (e.g., file, Redis, database), implement the `StorageAdapter` interface. See [adapters/README.md](./adapters/README.md) for examples.
-
-## Concurrency Guarantees
-
-- **Thread-Safe Flush**: Multiple concurrent `Flush()` calls are serialized via mutex
-- **Thread-Safe Init**: Double-checked locking prevents race conditions during auto-init
-- **Event Ordering**: FIFO order is maintained even during retry failures
-- **No Event Loss**: Events tracked during flush are queued for the next batch
-
-## Error Handling
-
-- **2xx Success**: Events cleared from storage
-- **4xx Client Errors**: Events dropped (no retry)
-- **5xx Server Errors**: Retried with exponential backoff (30s cap), re-queued on max retries
-- **Network Errors**: Same as 5xx
-
-## Architecture
-
-- **Client** – Public API, metadata management, disposal tracking
-- **Dispatcher** – Event batching, one-shot timer flushing, retry with context cancellation
-- **Queue** – Thread-safe FIFO event queue
-- **MetadataManager** – Thread-safe shared metadata
-- **Adapters** – Pluggable HTTP, storage, and logger implementations
-
-See [AGENTS.md](./AGENTS.md) for detailed architecture documentation.
+Use `RIPPLE_PORT` to move the server and `RIPPLE_ENDPOINT` to point the client
+at it. The local demo uses plain HTTP; the client adapter rewrites the scheme for
+localhost only, because the SDK requires HTTPS endpoints.
 
 ## Development
 
-```bash
-make test         # Run all tests
-make test-cover   # Run tests with coverage
-make fmt          # Format code
-make lint         # Run linter
-make build        # Build all packages
-make check        # Run all CI checks
+```sh
+make test        # unit tests
+make check       # format, lint, tests, build, 100% coverage gate
+make test-cover  # coverage report
 ```
-
-### Playground
-
-```bash
-# Terminal 1: Start server
-cd playground && make server
-
-# Terminal 2: Run client
-cd playground && make client
-```
-
-## Guides
-
-- [Security Best Practices](https://github.com/Tap30/ripple/blob/main/guides/SECURITY.md)
-- [Disaster Recovery](https://github.com/Tap30/ripple/blob/main/guides/DISASTER_RECOVERY.md)
-- [Performance Tuning](https://github.com/Tap30/ripple/blob/main/guides/PERFORMANCE_TUNING.md)
-
-## Design and API Contract
-
-Read the [Design and API Contract Documentation](https://github.com/Tap30/ripple/blob/main/DESIGN_AND_CONTRACTS.md) to learn about the framework-agnostic API contract for SDKs.
-
-## Contributing
-
-See the [contributing guide](https://github.com/Tap30/ripple-go/blob/main/CONTRIBUTING.md).
-
-Uses [Conventional Commits](https://www.conventionalcommits.org/) and automated semantic versioning.
 
 ## License
 
-Distributed under the [MIT license](https://github.com/Tap30/ripple-go/blob/main/LICENSE).
+MIT. See [LICENSE](LICENSE).
