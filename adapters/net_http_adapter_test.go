@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestHTTPClient(t *testing.T) {
+func TestNetHTTPAdapter(t *testing.T) {
 	t.Run("should post events with headers and decode the status", func(t *testing.T) {
 		var body []byte
 		var headers http.Header
@@ -21,7 +21,7 @@ func TestHTTPClient(t *testing.T) {
 		}))
 		defer server.Close()
 
-		client := NewHTTPClient()
+		client := NewNetHTTPAdapter()
 		response, err := client.Send(context.Background(), HTTPAdapterContext{
 			Endpoint:     server.URL,
 			Events:       []Event{{Name: "e1"}},
@@ -55,35 +55,35 @@ func TestHTTPClient(t *testing.T) {
 		}))
 		defer server.Close()
 
-		client := NewHTTPClientWithClient(server.Client())
+		client := NewNetHTTPAdapterWithClient(server.Client())
 		if _, err := client.Send(context.Background(), HTTPAdapterContext{Endpoint: server.URL}); err != nil {
 			t.Fatalf("send: %v", err)
 		}
 	})
 
 	t.Run("should fall back to a default client when nil is given", func(t *testing.T) {
-		client := NewHTTPClientWithClient(nil)
+		client := NewNetHTTPAdapterWithClient(nil)
 		if client.client == nil {
 			t.Fatal("expected default client")
 		}
 	})
 
 	t.Run("should return an error on invalid requests", func(t *testing.T) {
-		client := NewHTTPClient()
+		client := NewNetHTTPAdapter()
 		if _, err := client.Send(context.Background(), HTTPAdapterContext{Endpoint: "http://[::1"}); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("should return an error when the request fails", func(t *testing.T) {
-		client := NewHTTPClient()
+		client := NewNetHTTPAdapter()
 		if _, err := client.Send(context.Background(), HTTPAdapterContext{Endpoint: "https://127.0.0.1:1"}); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("should return an error when marshaling fails", func(t *testing.T) {
-		client := NewHTTPClient()
+		client := NewNetHTTPAdapter()
 		if _, err := client.Send(context.Background(), HTTPAdapterContext{
 			Endpoint: "https://example.com",
 			Events:   []Event{{Payload: map[string]any{"bad": make(chan int)}}},

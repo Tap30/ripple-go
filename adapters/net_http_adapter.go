@@ -9,28 +9,28 @@ import (
 	"net/http"
 )
 
-// HTTPClient is the built-in HTTP adapter using net/http.
-type HTTPClient struct {
+// NetHTTPAdapter is the built-in HTTP adapter using net/http.
+type NetHTTPAdapter struct {
 	client *http.Client
 }
 
-var _ HTTPAdapter = (*HTTPClient)(nil)
+var _ HTTPAdapter = (*NetHTTPAdapter)(nil)
 
-// NewHTTPClient creates the built-in HTTP adapter.
-func NewHTTPClient() *HTTPClient {
-	return &HTTPClient{client: &http.Client{}}
+// NewNetHTTPAdapter creates the built-in HTTP adapter.
+func NewNetHTTPAdapter() *NetHTTPAdapter {
+	return &NetHTTPAdapter{client: &http.Client{}}
 }
 
-// NewHTTPClientWithClient creates an HTTP adapter using a custom http.Client.
-func NewHTTPClientWithClient(client *http.Client) *HTTPClient {
+// NewNetHTTPAdapterWithClient creates an HTTP adapter using a custom http.Client.
+func NewNetHTTPAdapterWithClient(client *http.Client) *NetHTTPAdapter {
 	if client == nil {
 		client = &http.Client{}
 	}
-	return &HTTPClient{client: client}
+	return &NetHTTPAdapter{client: client}
 }
 
 // Send posts the events to the request endpoint.
-func (h *HTTPClient) Send(ctx context.Context, req HTTPAdapterContext) (*HTTPResponse, error) {
+func (h *NetHTTPAdapter) Send(ctx context.Context, req HTTPAdapterContext) (*HTTPResponse, error) {
 	body, err := json.Marshal(map[string]any{"events": req.Events})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal events: %w", err)

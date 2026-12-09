@@ -10,14 +10,14 @@ import (
 
 // ContextAwareHTTPAdapter wraps the standard adapter with a configurable timeout.
 type ContextAwareHTTPAdapter struct {
-	adapter *adapters.HTTPClient
+	adapter *adapters.NetHTTPAdapter
 	timeout time.Duration
 }
 
 // NewContextAwareHTTPAdapter creates an adapter with the given per-request timeout.
 func NewContextAwareHTTPAdapter(timeout time.Duration) *ContextAwareHTTPAdapter {
 	return &ContextAwareHTTPAdapter{
-		adapter: adapters.NewHTTPClient(),
+		adapter: adapters.NewNetHTTPAdapter(),
 		timeout: timeout,
 	}
 }

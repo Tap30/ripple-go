@@ -22,10 +22,10 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return buffer
 }
 
-func TestConsoleLoggerAdapter(t *testing.T) {
+func TestPrintLoggerAdapter(t *testing.T) {
 	t.Run("should log at or above the configured level", func(t *testing.T) {
 		buffer := captureLog(t)
-		logger := NewConsoleLoggerAdapter(LogLevelWarn)
+		logger := NewPrintLoggerAdapter(LogLevelWarn)
 		logger.Debug("debug")
 		logger.Info("info")
 		logger.Warn("warn")
@@ -42,7 +42,7 @@ func TestConsoleLoggerAdapter(t *testing.T) {
 
 	t.Run("should log everything at debug level", func(t *testing.T) {
 		buffer := captureLog(t)
-		logger := NewConsoleLoggerAdapter(LogLevelDebug)
+		logger := NewPrintLoggerAdapter(LogLevelDebug)
 		logger.Debug("debug")
 		logger.Info("info")
 		if !strings.Contains(buffer.String(), "debug") || !strings.Contains(buffer.String(), "info") {
@@ -52,7 +52,7 @@ func TestConsoleLoggerAdapter(t *testing.T) {
 
 	t.Run("should not log when level is none", func(t *testing.T) {
 		buffer := captureLog(t)
-		logger := NewConsoleLoggerAdapter(LogLevelNone)
+		logger := NewPrintLoggerAdapter(LogLevelNone)
 		logger.Debug("d")
 		logger.Info("i")
 		logger.Warn("w")
@@ -64,7 +64,7 @@ func TestConsoleLoggerAdapter(t *testing.T) {
 
 	t.Run("should default unknown levels to warn", func(t *testing.T) {
 		buffer := captureLog(t)
-		logger := NewConsoleLoggerAdapter(LogLevel("weird"))
+		logger := NewPrintLoggerAdapter(LogLevel("weird"))
 		logger.Info("info")
 		logger.Warn("warn")
 		if strings.Contains(buffer.String(), "info") || !strings.Contains(buffer.String(), "warn") {
@@ -74,7 +74,7 @@ func TestConsoleLoggerAdapter(t *testing.T) {
 
 	t.Run("should format without arguments", func(t *testing.T) {
 		buffer := captureLog(t)
-		logger := NewConsoleLoggerAdapter(LogLevelInfo)
+		logger := NewPrintLoggerAdapter(LogLevelInfo)
 		logger.Info("plain")
 		if !strings.Contains(buffer.String(), "plain") {
 			t.Fatalf("unexpected output %q", buffer.String())
@@ -83,7 +83,7 @@ func TestConsoleLoggerAdapter(t *testing.T) {
 
 	t.Run("should format a single string argument", func(t *testing.T) {
 		buffer := captureLog(t)
-		logger := NewConsoleLoggerAdapter(LogLevelInfo)
+		logger := NewPrintLoggerAdapter(LogLevelInfo)
 		logger.Info("message", "detail")
 		if !strings.Contains(buffer.String(), "message detail") {
 			t.Fatalf("unexpected output %q", buffer.String())
@@ -92,7 +92,7 @@ func TestConsoleLoggerAdapter(t *testing.T) {
 
 	t.Run("should format verbs and multiple arguments", func(t *testing.T) {
 		buffer := captureLog(t)
-		logger := NewConsoleLoggerAdapter(LogLevelInfo)
+		logger := NewPrintLoggerAdapter(LogLevelInfo)
 		logger.Info("value %d", 1)
 		logger.Info("values", 1, 2)
 		output := buffer.String()

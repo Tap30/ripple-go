@@ -1,6 +1,7 @@
 # Ripple Go Adapters
 
-This package contains the adapter interfaces and default implementations for the Ripple Go SDK.
+This package contains the adapter interfaces and default implementations for the
+Ripple Go SDK.
 
 ## Interfaces
 
@@ -10,23 +11,31 @@ Interface for HTTP communication. Implement this to use custom HTTP clients.
 
 ```go
 type HTTPAdapter interface {
-    Send(endpoint string, events []Event, headers map[string]string) (*HTTPResponse, error)
-    SendWithContext(ctx context.Context, endpoint string, events []Event, headers map[string]string) (*HTTPResponse, error)
+    Send(ctx context.Context, req HTTPAdapterContext) (*HTTPResponse, error)
+}
+
+type HTTPAdapterContext struct {
+    Endpoint     string
+    Events       []Event
+    Headers      map[string]string
+    APIKeyHeader string
 }
 ```
 
-**Default Implementation:** `NetHTTPAdapter`
+**Default implementation:** `NetHTTPAdapter`
 
 - Uses Go's standard `net/http` package
 - Sends events as JSON POST requests
-- Supports custom headers and context cancellation
+- Honors context cancellation and the provided headers
 
 ### StorageAdapter
 
 Interface for event persistence. Implement this to use custom storage backends.
+All methods must be idempotent.
 
 ```go
 type StorageAdapter interface {
+    Init() error
     Save(events []Event) error
     Load() ([]Event, error)
     Clear() error
@@ -34,10 +43,9 @@ type StorageAdapter interface {
 }
 ```
 
-**NoOp Implementation:** `NoOpStorageAdapter`
+**NoOp implementation:** `NoOpStorageAdapter`
 
 - Performs no storage operations
-- Default choice for most use cases
 - Useful when persistence is not required
 
 ### LoggerAdapter
@@ -53,20 +61,26 @@ type LoggerAdapter interface {
 }
 ```
 
-**Default Implementation:** `PrintLoggerAdapter` (configurable log level)
-**NoOp Implementation:** `NoOpLoggerAdapter` (silent)
+**Default implementation:** `PrintLoggerAdapter` (configurable log level)
+**NoOp implementation:** `NoOpLoggerAdapter` (silent)
 
 ## Types
 
 ### StorageQuotaExceededError
 
-Storage adapters should return this error when they cannot save events due to quota limits. The dispatcher logs it as a warning instead of an error.
+Storage adapters should return this error when they cannot save events due to
+quota limits. The dispatcher logs it as a warning instead of an error.
 
 ```go
 type StorageQuotaExceededError struct {
     Message string
+    Saved   int
+    Dropped int
 }
 ```
+
+When `Message` is empty, `Error()` reports `Storage quota exceeded: dropped N
+oldest events, saved M`.
 
 ## Custom Implementations
 
@@ -77,22 +91,19 @@ package main
 
 import (
     "context"
+
     "github.com/Tap30/ripple-go/adapters"
 )
 
 type MyHTTPAdapter struct{}
 
-func (a *MyHTTPAdapter) Send(endpoint string, events []adapters.Event, headers map[string]string) (*adapters.HTTPResponse, error) {
-    return a.SendWithContext(context.Background(), endpoint, events, headers)
-}
-
-func (a *MyHTTPAdapter) SendWithContext(ctx context.Context, endpoint string, events []adapters.Event, headers map[string]string) (*adapters.HTTPResponse, error) {
-    // your custom HTTP logic
+func (a *MyHTTPAdapter) Send(ctx context.Context, req adapters.HTTPAdapterContext) (*adapters.HTTPResponse, error) {
+    // your custom HTTP logic using req.Endpoint, req.Events and req.Headers
     return &adapters.HTTPResponse{Status: 200}, nil
 }
 ```
 
-### Example: Custom Storage Adapter
+### Example: File Storage Adapter
 
 ```go
 package main
@@ -100,11 +111,16 @@ package main
 import (
     "encoding/json"
     "os"
+
     "github.com/Tap30/ripple-go/adapters"
 )
 
 type FileStorage struct {
     filepath string
+}
+
+func (f *FileStorage) Init() error {
+    return nil
 }
 
 func (f *FileStorage) Save(events []adapters.Event) error {
@@ -139,7 +155,6 @@ func (f *FileStorage) Clear() error {
 }
 
 func (f *FileStorage) Close() error {
-    // No persistent connections for file storage
     return nil
 }
 ```
@@ -152,6 +167,7 @@ package main
 import (
     "context"
     "encoding/json"
+
     "github.com/Tap30/ripple-go/adapters"
     "github.com/redis/go-redis/v9"
 )
@@ -161,11 +177,8 @@ type RedisStorage struct {
     key    string
 }
 
-func NewRedisStorage(addr, key string) *RedisStorage {
-    return &RedisStorage{
-        client: redis.NewClient(&redis.Options{Addr: addr}),
-        key:    key,
-    }
+func (r *RedisStorage) Init() error {
+    return r.client.Ping(context.Background()).Err()
 }
 
 func (r *RedisStorage) Save(events []adapters.Event) error {
@@ -225,6 +238,10 @@ func main() {
     }
     defer client.Dispose()
 
-    client.Track("event", nil, nil)
+    if err := client.Init(); err != nil {
+        panic(err)
+    }
+
+    _ = client.Track("event", nil)
 }
 ```

@@ -115,11 +115,11 @@ type ClientConfig struct {
 	MaxBufferSize int
 	// EventTTL drops events older than this at flush time. Zero disables it.
 	EventTTL time.Duration
-	// HTTPAdapter performs HTTP requests. Default: built-in HTTPClient.
+	// HTTPAdapter performs HTTP requests. Default: built-in NetHTTPAdapter.
 	HTTPAdapter HTTPAdapter
 	// StorageAdapter persists events. Required.
 	StorageAdapter StorageAdapter
-	// LoggerAdapter performs internal logging. Default: ConsoleLoggerAdapter(WARN).
+	// LoggerAdapter performs internal logging. Default: PrintLoggerAdapter(WARN).
 	LoggerAdapter LoggerAdapter
 	// EventSampler decides whether an event is enqueued. nil keeps all events.
 	EventSampler func(Event) bool

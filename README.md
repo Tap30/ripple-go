@@ -90,9 +90,9 @@ rejected by `NewClient`.
 | `RetryOptions.BackoffFactor` | `2` | Exponential backoff multiplier. |
 | `MaxBufferSize` | `50` | Max events held; oldest are evicted (FIFO). Must be `>= BatchOptions.Size`. |
 | `EventTTL` | disabled | Drop events older than this at flush time. |
-| `HTTPAdapter` | built-in `HTTPClient` | Transport implementation. |
+| `HTTPAdapter` | built-in `NetHTTPAdapter` | Transport implementation. |
 | `StorageAdapter` | required | Persistence implementation. |
-| `LoggerAdapter` | `ConsoleLoggerAdapter(WARN)` | Internal logging. |
+| `LoggerAdapter` | `PrintLoggerAdapter(WARN)` | Internal logging. |
 | `EventSampler` | keep all | `func(Event) bool`; return `false` to drop. |
 | `Hooks` | none | Telemetry hooks (see below). |
 | `TelemetryOptions` | none | Automatic telemetry reporting. |

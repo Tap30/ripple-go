@@ -51,7 +51,7 @@ func NewClient(config ClientConfig) (*Client, error) {
 		config.APIKeyHeader = DefaultAPIKeyHeader
 	}
 	if config.HTTPAdapter == nil {
-		config.HTTPAdapter = NewDefaultHTTPClient()
+		config.HTTPAdapter = NewDefaultHTTPAdapter()
 	}
 	if config.LoggerAdapter == nil {
 		config.LoggerAdapter = NewDefaultLogger()

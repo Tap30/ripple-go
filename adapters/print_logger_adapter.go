@@ -6,20 +6,20 @@ import (
 	"strings"
 )
 
-// ConsoleLoggerAdapter implements LoggerAdapter using the standard log package.
-type ConsoleLoggerAdapter struct {
+// PrintLoggerAdapter implements LoggerAdapter using the standard log package.
+type PrintLoggerAdapter struct {
 	level LogLevel
 }
 
-// NewConsoleLoggerAdapter creates a console logger. Defaults to WARN when an
+// NewPrintLoggerAdapter creates a console logger. Defaults to WARN when an
 // empty or unknown level is given.
-func NewConsoleLoggerAdapter(level LogLevel) *ConsoleLoggerAdapter {
+func NewPrintLoggerAdapter(level LogLevel) *PrintLoggerAdapter {
 	switch level {
 	case LogLevelDebug, LogLevelInfo, LogLevelWarn, LogLevelError, LogLevelNone:
 	default:
 		level = LogLevelWarn
 	}
-	return &ConsoleLoggerAdapter{level: level}
+	return &PrintLoggerAdapter{level: level}
 }
 
 var levelOrder = map[LogLevel]int{
@@ -29,7 +29,7 @@ var levelOrder = map[LogLevel]int{
 	LogLevelError: 3,
 }
 
-func (c *ConsoleLoggerAdapter) shouldLog(level LogLevel) bool {
+func (c *PrintLoggerAdapter) shouldLog(level LogLevel) bool {
 	if c.level == LogLevelNone {
 		return false
 	}
@@ -37,28 +37,28 @@ func (c *ConsoleLoggerAdapter) shouldLog(level LogLevel) bool {
 }
 
 // Debug logs a debug message.
-func (c *ConsoleLoggerAdapter) Debug(message string, args ...any) {
+func (c *PrintLoggerAdapter) Debug(message string, args ...any) {
 	if c.shouldLog(LogLevelDebug) {
 		log.Print("[Ripple] DEBUG " + formatMessage(message, args))
 	}
 }
 
 // Info logs an info message.
-func (c *ConsoleLoggerAdapter) Info(message string, args ...any) {
+func (c *PrintLoggerAdapter) Info(message string, args ...any) {
 	if c.shouldLog(LogLevelInfo) {
 		log.Print("[Ripple] INFO " + formatMessage(message, args))
 	}
 }
 
 // Warn logs a warning message.
-func (c *ConsoleLoggerAdapter) Warn(message string, args ...any) {
+func (c *PrintLoggerAdapter) Warn(message string, args ...any) {
 	if c.shouldLog(LogLevelWarn) {
 		log.Print("[Ripple] WARN " + formatMessage(message, args))
 	}
 }
 
 // Error logs an error message.
-func (c *ConsoleLoggerAdapter) Error(message string, args ...any) {
+func (c *PrintLoggerAdapter) Error(message string, args ...any) {
 	if c.shouldLog(LogLevelError) {
 		log.Print("[Ripple] ERROR " + formatMessage(message, args))
 	}

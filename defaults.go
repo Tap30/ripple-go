@@ -2,12 +2,12 @@ package ripple
 
 import "github.com/Tap30/ripple-go/adapters"
 
-// NewDefaultHTTPClient creates the built-in HTTP adapter.
-func NewDefaultHTTPClient() HTTPAdapter {
-	return adapters.NewHTTPClient()
+// NewDefaultHTTPAdapter creates the built-in HTTP adapter.
+func NewDefaultHTTPAdapter() HTTPAdapter {
+	return adapters.NewNetHTTPAdapter()
 }
 
-// NewDefaultLogger creates the default console logger at WARN level.
+// NewDefaultLogger creates the default print logger at WARN level.
 func NewDefaultLogger() LoggerAdapter {
-	return adapters.NewConsoleLoggerAdapter(LogLevelWarn)
+	return adapters.NewPrintLoggerAdapter(LogLevelWarn)
 }

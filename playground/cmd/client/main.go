@@ -135,7 +135,7 @@ func newClient() (*ripple.Client, error) {
 		EventTTL:       time.Hour,
 		HTTPAdapter:    NewContextAwareHTTPAdapter(10 * time.Second),
 		StorageAdapter: NewFileStorageAdapter(fileStoragePath),
-		LoggerAdapter:  adapters.NewConsoleLoggerAdapter(adapters.LogLevelDebug),
+		LoggerAdapter:  adapters.NewPrintLoggerAdapter(adapters.LogLevelDebug),
 	})
 }
 
