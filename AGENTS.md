@@ -38,6 +38,9 @@ make fmt         # gofmt -s -w .
 make lint        # go vet + golangci-lint
 ```
 
+Linting requires golangci-lint v2
+(`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2`).
+
 `make check` must pass before finishing any change. Coverage must stay at 100%;
 any exclusion needs an inline justification.
 

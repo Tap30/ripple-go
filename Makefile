@@ -40,6 +40,11 @@ lint:
 	@echo "Running linter..."
 	$(GO) vet ./...
 	@if command -v golangci-lint >/dev/null 2>&1; then \
+		if ! golangci-lint version 2>&1 | grep -q 'version 2\.'; then \
+			echo "golangci-lint v2 is required. Install it with:"; \
+			echo "  go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2"; \
+			exit 1; \
+		fi; \
 		echo "Running golangci-lint..."; \
 		golangci-lint run; \
 	else \

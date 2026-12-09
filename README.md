@@ -235,6 +235,12 @@ make check       # format, lint, tests, build, 100% coverage gate
 make test-cover  # coverage report
 ```
 
+Linting uses golangci-lint v2:
+
+```sh
+go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
