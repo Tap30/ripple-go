@@ -2,6 +2,7 @@ package ripple
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -79,6 +80,38 @@ func TestPredefinedPayloadSerialization(t *testing.T) {
 			Order: CheckoutOrder{TotalValue: Money{Amount: 1, Currency: "USD"}, Products: []Product{}},
 		}}
 		assertJSON(t, payload, `{"checkout":{"order":{"totalValue":{"amount":1,"currency":"USD"},"products":[]},"step":"1"}}`)
+	})
+
+	t.Run("should include cartId in a checkout order when set", func(t *testing.T) {
+		payload := CheckoutStartedPayload{Checkout: Checkout{
+			Step: "1",
+			Order: CheckoutOrder{
+				CartID:     "cart-1",
+				TotalValue: Money{Amount: 1, Currency: "USD"},
+				Products:   []Product{},
+			},
+		}}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if !strings.Contains(string(raw), `"cartId":"cart-1"`) {
+			t.Fatalf("checkout order must include cartId: %s", raw)
+		}
+	})
+
+	t.Run("should omit an empty checkout cartId", func(t *testing.T) {
+		payload := CheckoutStartedPayload{Checkout: Checkout{
+			Step:  "1",
+			Order: CheckoutOrder{TotalValue: Money{Amount: 1, Currency: "USD"}, Products: []Product{}},
+		}}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if strings.Contains(string(raw), `"cartId"`) {
+			t.Fatalf("checkout order must omit an empty cartId: %s", raw)
+		}
 	})
 }
 

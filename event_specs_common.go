@@ -105,6 +105,7 @@ type Order struct {
 
 // CheckoutOrder is the in-progress order inside a checkout session.
 type CheckoutOrder struct {
+	CartID           string           `json:"cartId,omitempty"`
 	TotalValue       Money            `json:"totalValue"`
 	TotalDiscount    *Money           `json:"totalDiscount,omitempty"`
 	SubtotalValue    *Money           `json:"subtotalValue,omitempty"`
