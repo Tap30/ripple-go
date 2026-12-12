@@ -49,6 +49,68 @@ type DropInfo struct {
 	Reason     DropReason
 }
 
+type telemetryFlushPayload struct {
+	EventCount int `json:"eventCount"`
+	BatchCount int `json:"batchCount"`
+}
+
+type telemetrySendSuccessPayload struct {
+	BatchSize int `json:"batchSize"`
+	Status    int `json:"status"`
+}
+
+type telemetrySendFailurePayload struct {
+	BatchSize int    `json:"batchSize"`
+	Error     string `json:"error"`
+	Attempt   int    `json:"attempt"`
+}
+
+type telemetryRetryPayload struct {
+	Attempt int   `json:"attempt"`
+	DelayMs int64 `json:"delay"`
+}
+
+type telemetryDropPayload struct {
+	EventCount int        `json:"eventCount"`
+	Reason     DropReason `json:"reason"`
+}
+
+func telemetryFlushPayloadFrom(info FlushInfo) telemetryFlushPayload {
+	payload := telemetryFlushPayload{}
+	payload.EventCount = info.EventCount
+	payload.BatchCount = info.BatchCount
+	return payload
+}
+
+func telemetrySendSuccessPayloadFrom(info SendSuccessInfo) telemetrySendSuccessPayload {
+	payload := telemetrySendSuccessPayload{}
+	payload.BatchSize = info.BatchSize
+	payload.Status = info.Status
+	return payload
+}
+
+func telemetrySendFailurePayloadFrom(info SendFailureInfo) telemetrySendFailurePayload {
+	payload := telemetrySendFailurePayload{}
+	payload.BatchSize = info.BatchSize
+	payload.Error = info.Error
+	payload.Attempt = info.Attempt
+	return payload
+}
+
+func telemetryRetryPayloadFrom(info RetryInfo) telemetryRetryPayload {
+	payload := telemetryRetryPayload{}
+	payload.Attempt = info.Attempt
+	payload.DelayMs = info.Delay.Milliseconds()
+	return payload
+}
+
+func telemetryDropPayloadFrom(info DropInfo) telemetryDropPayload {
+	payload := telemetryDropPayload{}
+	payload.EventCount = info.EventCount
+	payload.Reason = info.Reason
+	return payload
+}
+
 // EnqueueInfo is provided to OnEnqueue.
 type EnqueueInfo struct {
 	BufferSize int

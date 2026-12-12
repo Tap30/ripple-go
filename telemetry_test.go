@@ -45,6 +45,89 @@ func TestTelemetryHooks(t *testing.T) {
 	})
 }
 
+func TestTelemetryPayloadWireFormat(t *testing.T) {
+	received := make(chan []map[string]any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read telemetry request: %v", err)
+			return
+		}
+		var payload struct {
+			Events []map[string]any `json:"events"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Errorf("unmarshal telemetry request: %v", err)
+			return
+		}
+		received <- payload.Events
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	retryInfo := make(chan RetryInfo, 1)
+	client := newTestClient(t, &fakeHTTP{statuses: []int{http.StatusServiceUnavailable, http.StatusOK}}, &fakeStorage{}, func(c *ClientConfig) {
+		c.TelemetryOptions = &TelemetryOptions{Endpoint: server.URL, FlushInterval: time.Hour}
+		c.RetryOptions.MinDelay = 10 * time.Millisecond
+		c.RetryOptions.MaxDelay = 10 * time.Millisecond
+		c.BatchOptions.Size = 100
+		c.MaxBufferSize = 100
+		c.Hooks.OnRetry = func(info RetryInfo) { retryInfo <- info }
+	})
+
+	_ = client.Track("e1", nil)
+	if err := client.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	var retry RetryInfo
+	select {
+	case retry = <-retryInfo:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected retry hook")
+	}
+	client.Dispose()
+
+	var events []map[string]any
+	select {
+	case events = <-received:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected telemetry request")
+	}
+	if len(events) != 3 {
+		t.Fatalf("expected flush, retry, and success telemetry events, got %d", len(events))
+	}
+
+	for _, event := range events {
+		payload, ok := event["payload"].(map[string]any)
+		if !ok {
+			t.Fatalf("telemetry event has no payload map: %v", event)
+		}
+		switch event["name"] {
+		case "sdk_event_flush":
+			if payload["eventCount"] != float64(1) || payload["batchCount"] != float64(1) {
+				t.Fatalf("unexpected flush payload: %v", payload)
+			}
+			if _, ok := payload["EventCount"]; ok {
+				t.Fatal("flush payload must not contain PascalCase keys")
+			}
+		case "sdk_event_retry":
+			if payload["attempt"] != float64(retry.Attempt) {
+				t.Fatalf("unexpected retry attempt: %v", payload)
+			}
+			if payload["delay"] != float64(retry.Delay.Milliseconds()) {
+				t.Fatalf("retry delay must be milliseconds: payload=%v hook=%s", payload, retry.Delay)
+			}
+		case "sdk_event_send_success":
+			if payload["batchSize"] != float64(1) || payload["status"] != float64(http.StatusOK) {
+				t.Fatalf("unexpected success payload: %v", payload)
+			}
+		default:
+			t.Fatalf("unexpected telemetry event: %v", event)
+		}
+	}
+}
+
 func TestAutomaticTelemetry(t *testing.T) {
 	t.Run("should post telemetry events to the configured endpoint", func(t *testing.T) {
 		received := make(chan []map[string]any, 4)
@@ -157,7 +240,7 @@ func TestTelemetryReporterBranches(t *testing.T) {
 		})
 		defer reporter.dispose()
 
-		reporter.report("sdk_event_flush", FlushInfo{})
+		reporter.report("sdk_event_flush", telemetryFlushPayload{})
 		reporter.flush()
 	})
 
@@ -173,7 +256,7 @@ func TestTelemetryReporterBranches(t *testing.T) {
 		})
 		defer reporter.dispose()
 
-		reporter.report("sdk_event_flush", FlushInfo{})
+		reporter.report("sdk_event_flush", telemetryFlushPayload{})
 		reporter.flush()
 	})
 
@@ -207,7 +290,7 @@ func TestTelemetryReporterDefaultsAndErrors(t *testing.T) {
 		reporter := newTelemetryReporter(TelemetryOptions{Endpoint: "https://example.com"}, telemetryContext{})
 		defer reporter.dispose()
 
-		reporter.report("sdk_event_flush", FlushInfo{EventCount: 1})
+		reporter.report("sdk_event_flush", telemetryFlushPayload{EventCount: 1})
 		if reporter.buffer.Size() != 1 {
 			t.Fatalf("expected one buffered event, got %d", reporter.buffer.Size())
 		}
@@ -218,7 +301,7 @@ func TestTelemetryReporterDefaultsAndErrors(t *testing.T) {
 		reporter := newTelemetryReporter(TelemetryOptions{Disabled: true, Endpoint: "https://example.com", FlushInterval: time.Hour}, telemetryContext{})
 		defer reporter.dispose()
 
-		reporter.report("sdk_event_flush", FlushInfo{})
+		reporter.report("sdk_event_flush", telemetryFlushPayload{})
 		if reporter.buffer.Size() != 0 {
 			t.Fatal("expected nothing buffered")
 		}

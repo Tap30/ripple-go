@@ -298,23 +298,23 @@ func (c *Client) getSdkInfo() SdkInfo {
 func withTelemetry(hooks TelemetryHooks, reporter *telemetryReporter) TelemetryHooks {
 	return TelemetryHooks{
 		OnFlush: func(info FlushInfo) {
-			reporter.report("sdk_event_flush", info)
+			reporter.report("sdk_event_flush", telemetryFlushPayloadFrom(info))
 			hooks.OnFlush(info)
 		},
 		OnSendSuccess: func(info SendSuccessInfo) {
-			reporter.report("sdk_event_send_success", info)
+			reporter.report("sdk_event_send_success", telemetrySendSuccessPayloadFrom(info))
 			hooks.OnSendSuccess(info)
 		},
 		OnSendFailure: func(info SendFailureInfo) {
-			reporter.report("sdk_event_send_failure", info)
+			reporter.report("sdk_event_send_failure", telemetrySendFailurePayloadFrom(info))
 			hooks.OnSendFailure(info)
 		},
 		OnRetry: func(info RetryInfo) {
-			reporter.report("sdk_event_retry", info)
+			reporter.report("sdk_event_retry", telemetryRetryPayloadFrom(info))
 			hooks.OnRetry(info)
 		},
 		OnDrop: func(info DropInfo) {
-			reporter.report("sdk_event_drop", info)
+			reporter.report("sdk_event_drop", telemetryDropPayloadFrom(info))
 			hooks.OnDrop(info)
 		},
 		OnEnqueue: func(info EnqueueInfo) {
