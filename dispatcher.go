@@ -2,281 +2,300 @@ package ripple
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"math/rand"
+	"strconv"
 	"sync"
 	"time"
 )
 
-const (
-	maxBackoffDuration = 30 * time.Second
-	maxJitterMs        = 1000
-)
-
 // Dispatcher manages event queuing, batching, flushing, and retry logic.
 type Dispatcher struct {
-	config         DispatcherConfig
-	queue          *Queue
-	httpAdapter    HTTPAdapter
-	storageAdapter StorageAdapter
-	loggerAdapter  LoggerAdapter
-	headers        map[string]string
-	timer          *time.Timer
-	flushMu        sync.Mutex
-	retryCancel    context.CancelFunc
-	disposed       bool
-	mu             sync.Mutex
+	config       DispatcherConfig
+	buffer       *Buffer[Event]
+	httpClient   HTTPAdapter
+	storage      StorageAdapter
+	logger       LoggerAdapter
+	flushMutex   *Mutex
+	storageMutex *Mutex
+	retryMu      sync.Mutex
+	retryCancel  context.CancelFunc
+	retryContext context.Context
+	timerMu      sync.Mutex
+	timer        *time.Timer
+	disposedMu   sync.Mutex
+	disposed     bool
 }
 
-// NewDispatcher creates a new Dispatcher instance.
-func NewDispatcher(config DispatcherConfig, httpAdapter HTTPAdapter, storageAdapter StorageAdapter, loggerAdapter LoggerAdapter) *Dispatcher {
-	return &Dispatcher{
-		config:         config,
-		queue:          NewQueue(),
-		httpAdapter:    httpAdapter,
-		storageAdapter: storageAdapter,
-		loggerAdapter:  loggerAdapter,
-		headers: map[string]string{
-			config.APIKeyHeader: config.APIKey,
-			"Content-Type":      "application/json",
-		},
+var errFlushAborted = errors.New("flush aborted")
+
+// NewDispatcher creates a Dispatcher. It validates that maxBufferSize is not
+// smaller than the batch size.
+func NewDispatcher(config DispatcherConfig, httpClient HTTPAdapter, storage StorageAdapter) (*Dispatcher, error) {
+	if config.MaxBufferSize < config.MaxBatchSize {
+		return nil, errors.New(
+			"invalid configuration: maxBufferSize must be greater than or equal to batch size. " +
+				"the batch size will never be reached and events will be dropped unnecessarily",
+		)
 	}
+
+	config.Hooks = safeHooks(config.Hooks)
+
+	buffer, err := NewBuffer[Event](config.MaxBufferSize)
+	if err != nil {
+		return nil, err
+	}
+
+	d := &Dispatcher{
+		config:       config,
+		buffer:       buffer,
+		httpClient:   httpClient,
+		storage:      storage,
+		logger:       config.Logger,
+		flushMutex:   NewMutex(),
+		storageMutex: NewMutex(),
+	}
+	d.resetRetryContext()
+
+	return d, nil
 }
 
-// Enqueue adds an event to the queue.
-func (d *Dispatcher) Enqueue(event Event) {
-	d.mu.Lock()
-	if d.disposed {
-		d.mu.Unlock()
-		d.loggerAdapter.Warn("Cannot enqueue event: Dispatcher has been disposed")
-		return
-	}
-	d.mu.Unlock()
-
-	d.queue.Enqueue(event)
-
-	// Apply buffer limit and persist
-	eventsToSave := d.applyQueueLimit(d.queue.ToSlice())
-	if len(eventsToSave) < d.queue.Len() {
-		d.queue.Clear()
-		d.queue.LoadFromSlice(eventsToSave)
-	}
-
-	if err := d.storageAdapter.Save(eventsToSave); err != nil {
-		d.logStorageError("Failed to persist events to storage", err, map[string]any{
-			"queueSize": d.queue.Len(),
-		})
-	}
-
-	if d.queue.Len() >= d.config.MaxBatchSize {
-		d.Flush()
-	} else {
-		d.scheduleFlush()
-	}
-}
-
-// Flush immediately flushes all queued events.
-func (d *Dispatcher) Flush() {
-	d.flushMu.Lock()
-	defer d.flushMu.Unlock()
-
-	d.stopTimer()
-
-	if d.queue.IsEmpty() {
-		return
-	}
-
+func (d *Dispatcher) resetRetryContext() {
 	ctx, cancel := context.WithCancel(context.Background())
-	d.mu.Lock()
+	d.retryMu.Lock()
+	d.retryContext = ctx
 	d.retryCancel = cancel
-	d.mu.Unlock()
-	defer cancel()
-
-	allEvents := d.queue.ToSlice()
-	d.queue.Clear()
-
-	for i := 0; i < len(allEvents); i += d.config.MaxBatchSize {
-		end := i + d.config.MaxBatchSize
-		if end > len(allEvents) {
-			end = len(allEvents)
-		}
-		d.sendWithRetry(ctx, allEvents[i:end], 0)
-	}
+	d.retryMu.Unlock()
 }
 
-// Restore loads persisted events from storage.
-func (d *Dispatcher) Restore() {
-	d.mu.Lock()
-	d.disposed = false
-	d.mu.Unlock()
-
-	events, err := d.storageAdapter.Load()
-	if err != nil {
-		d.loggerAdapter.Error("Failed to restore events from storage", map[string]any{
-			"error": err.Error(),
-		})
+// Enqueue adds an event to the buffer, persists it, and flushes when the batch
+// size is reached or schedules a one-shot flush otherwise.
+func (d *Dispatcher) Enqueue(event Event) {
+	if d.isDisposed() {
+		d.logger.Warn("Cannot enqueue event: Dispatcher has been disposed")
 		return
 	}
 
-	limited := d.applyQueueLimit(events)
-	d.queue.LoadFromSlice(limited)
+	d.buffer.Enqueue(event)
+	d.config.Hooks.OnEnqueue(EnqueueInfo{BufferSize: d.buffer.Size()})
 
-	if d.queue.Len() > 0 {
-		d.scheduleFlush()
+	d.persistBuffer()
+
+	if d.buffer.Size() >= d.config.MaxBatchSize {
+		_ = d.Flush()
+		return
 	}
+	d.scheduleFlush()
 }
 
-// Dispose cleans up resources: aborts retries, clears queue, releases mutex.
-func (d *Dispatcher) Dispose() {
-	d.mu.Lock()
-	d.disposed = true
-	cancel := d.retryCancel
-	d.mu.Unlock()
+// Flush sends all queued events, dropping expired events and batching by count
+// and payload size.
+func (d *Dispatcher) Flush() error {
+	return d.flushMutex.RunAtomic(func() error {
+		d.stopTimer()
 
-	if cancel != nil {
-		cancel()
-	}
+		if d.buffer.IsEmpty() {
+			return nil
+		}
 
-	d.stopTimer()
-	d.queue.Clear()
+		ttl := d.config.EventTTL
+		now := time.Now().UnixMilli()
+		if ttl <= 0 {
+			now = 0
+		}
 
-	if err := d.storageAdapter.Close(); err != nil {
-		d.loggerAdapter.Error("failed to close storage adapter", map[string]any{
-			"error": err.Error(),
-		})
-	}
+		var totalEvents, totalBatches, dropped int
+		var batch []Event
+		var batchSize int
+
+		for !d.buffer.IsEmpty() {
+			event, _ := d.buffer.Dequeue()
+			eventSize := serializedSize(event)
+
+			if ttl > 0 && now-event.IssuedAt > ttl.Milliseconds() {
+				dropped++
+				continue
+			}
+
+			if len(batch) > 0 && (len(batch) >= d.config.MaxBatchSize || batchSize+eventSize > d.config.MaxPayloadSize) {
+				totalEvents += len(batch)
+				totalBatches++
+
+				success := d.sendWithRetry(batch, 0)
+				if !success {
+					d.requeueBatch(append(append([]Event{}, batch...), event))
+					return nil
+				}
+
+				batch = nil
+				batchSize = 0
+			}
+
+			batch = append(batch, event)
+			batchSize += eventSize
+		}
+
+		if dropped > 0 {
+			d.config.Hooks.OnDrop(DropInfo{EventCount: dropped, Reason: DropReasonExpired})
+		}
+
+		if len(batch) > 0 {
+			totalEvents += len(batch)
+			totalBatches++
+
+			d.config.Hooks.OnFlush(FlushInfo{EventCount: totalEvents, BatchCount: totalBatches})
+
+			if !d.sendWithRetry(batch, 0) {
+				d.requeueBatch(batch)
+			}
+		}
+
+		return nil
+	})
 }
 
-// applyQueueLimit applies the maxBufferSize limit using FIFO eviction.
-func (d *Dispatcher) applyQueueLimit(events []Event) []Event {
-	if d.config.MaxBufferSize > 0 && len(events) > d.config.MaxBufferSize {
-		return events[len(events)-d.config.MaxBufferSize:]
-	}
-	return events
-}
-
-// sendWithRetry sends events with exponential backoff retry logic.
-// Note: This method never logs headers to prevent API key exposure.
-func (d *Dispatcher) sendWithRetry(ctx context.Context, events []Event, attempt int) {
-	resp, err := d.httpAdapter.SendWithContext(ctx, d.config.Endpoint, events, d.headers)
-
+func serializedSize(event Event) int {
+	data, err := json.Marshal(event)
 	if err != nil {
-		d.handleNetworkError(ctx, err, events, attempt)
-	} else {
-		d.handleResponse(ctx, resp, events, attempt)
+		return 0
+	}
+	return len(data)
+}
+
+func (d *Dispatcher) sendWithRetry(events []Event, attempt int) bool {
+	d.retryMu.Lock()
+	ctx := d.retryContext
+	d.retryMu.Unlock()
+
+	response, err := d.httpClient.Send(ctx, HTTPAdapterContext{
+		Endpoint: d.config.Endpoint,
+		Events:   events,
+		Headers: map[string]string{
+			d.config.APIKeyHeader: d.config.APIKey,
+			"Content-Type":        "application/json",
+		},
+		APIKeyHeader: d.config.APIKeyHeader,
+	})
+	if err != nil {
+		return d.handleNetworkError(ctx, err, events, attempt)
+	}
+	return d.handleResponse(response, events, attempt)
+}
+
+func (d *Dispatcher) handleResponse(response *HTTPResponse, events []Event, attempt int) bool {
+	switch {
+	case response.Status >= 200 && response.Status < 300:
+		d.persistBuffer()
+		d.config.Hooks.OnSendSuccess(SendSuccessInfo{BatchSize: len(events), Status: response.Status})
+		return true
+
+	case response.Status >= 400 && response.Status < 500:
+		d.logger.Warn("4xx client error, dropping events")
+		d.persistBuffer()
+		d.config.Hooks.OnDrop(DropInfo{EventCount: len(events), Reason: DropReasonClientError})
+		return true
+
+	case response.Status >= 500:
+		return d.handleServerError(response.Status, events, attempt)
+
+	default:
+		d.logger.Warn("Unexpected status code, dropping events")
+		d.persistBuffer()
+		return true
 	}
 }
 
-func (d *Dispatcher) handleResponse(ctx context.Context, resp *HTTPResponse, events []Event, attempt int) {
-	if resp.Status >= 200 && resp.Status < 300 {
-		if err := d.storageAdapter.Clear(); err != nil {
-			d.loggerAdapter.Error("Failed to clear storage after successful send", map[string]any{
-				"error": err.Error(),
-			})
-		}
-	} else if resp.Status >= 400 && resp.Status < 500 {
-		d.loggerAdapter.Warn("4xx client error, dropping events", map[string]any{
-			"status":      resp.Status,
-			"eventsCount": len(events),
-		})
-		if err := d.storageAdapter.Clear(); err != nil {
-			d.loggerAdapter.Error("Failed to clear storage after 4xx error", map[string]any{
-				"error": err.Error(),
-			})
-		}
-	} else if resp.Status >= 500 {
-		d.handleServerError(ctx, resp.Status, events, attempt)
-	} else {
-		d.loggerAdapter.Warn("Unexpected status code, dropping events", map[string]any{
-			"status":      resp.Status,
-			"eventsCount": len(events),
-		})
-		if err := d.storageAdapter.Clear(); err != nil {
-			d.loggerAdapter.Error("Failed to clear storage after unexpected status", map[string]any{
-				"error": err.Error(),
-			})
-		}
-	}
-}
-
-func (d *Dispatcher) handleServerError(ctx context.Context, status int, events []Event, attempt int) {
+func (d *Dispatcher) handleServerError(status int, events []Event, attempt int) bool {
 	if attempt < d.config.MaxRetries {
-		d.loggerAdapter.Warn("5xx server error, retrying", map[string]any{
-			"status":     status,
-			"attempt":    attempt + 1,
-			"maxRetries": d.config.MaxRetries,
-		})
+		d.logger.Warn("5xx server error, retrying")
 
-		if !d.delay(ctx, d.calculateBackoff(attempt)) {
-			return
+		backoff := CalculateBackoff(attempt, d.config.MinDelay, d.config.MaxDelay, d.config.BackoffFactor)
+		d.config.Hooks.OnRetry(RetryInfo{Attempt: attempt + 1, Delay: backoff})
+
+		if err := d.wait(backoff); err != nil {
+			return false
 		}
-		d.sendWithRetry(ctx, events, attempt+1)
-	} else {
-		d.loggerAdapter.Error("5xx server error, max retries reached", map[string]any{
-			"status":      status,
-			"maxRetries":  d.config.MaxRetries,
-			"eventsCount": len(events),
-		})
-		d.requeueEvents(events)
+		return d.sendWithRetry(events, attempt+1)
 	}
+
+	d.logger.Error("5xx server error, max retries reached")
+	d.config.Hooks.OnSendFailure(SendFailureInfo{BatchSize: len(events), Error: "5xx: " + strconv.Itoa(status), Attempt: attempt})
+	return false
 }
 
-func (d *Dispatcher) handleNetworkError(ctx context.Context, err error, events []Event, attempt int) {
-	d.loggerAdapter.Error("Network error occurred", map[string]any{"error": err.Error()})
+func (d *Dispatcher) handleNetworkError(ctx context.Context, err error, events []Event, attempt int) bool {
+	if errors.Is(err, ErrDelayAborted) || ctx.Err() != nil {
+		return false
+	}
+
+	d.logger.Error("Network error occurred")
 
 	if attempt < d.config.MaxRetries {
-		d.loggerAdapter.Warn("Network error, retrying", map[string]any{
-			"attempt":    attempt + 1,
-			"maxRetries": d.config.MaxRetries,
-			"error":      err.Error(),
-		})
+		backoff := CalculateBackoff(attempt, d.config.MinDelay, d.config.MaxDelay, d.config.BackoffFactor)
+		d.config.Hooks.OnRetry(RetryInfo{Attempt: attempt + 1, Delay: backoff})
 
-		if !d.delay(ctx, d.calculateBackoff(attempt)) {
-			return
+		if waitErr := d.wait(backoff); waitErr != nil {
+			return false
 		}
-		d.sendWithRetry(ctx, events, attempt+1)
-	} else {
-		d.loggerAdapter.Error("Network error, max retries reached", map[string]any{
-			"maxRetries":  d.config.MaxRetries,
-			"eventsCount": len(events),
-			"error":       err.Error(),
-		})
-		d.requeueEvents(events)
+		return d.sendWithRetry(events, attempt+1)
 	}
+
+	d.logger.Error("Network error, max retries reached")
+	d.config.Hooks.OnSendFailure(SendFailureInfo{BatchSize: len(events), Error: err.Error(), Attempt: attempt})
+	return false
 }
 
-func (d *Dispatcher) requeueEvents(events []Event) {
-	currentQueue := d.queue.ToSlice()
-	events = append(events, currentQueue...)
-	limited := d.applyQueueLimit(events)
-	d.queue.Clear()
-	d.queue.LoadFromSlice(limited)
-
-	if err := d.storageAdapter.Save(limited); err != nil {
-		d.logStorageError("Failed to persist events after requeue", err, nil)
-	}
+func (d *Dispatcher) wait(backoff time.Duration) error {
+	d.retryMu.Lock()
+	ctx := d.retryContext
+	d.retryMu.Unlock()
+	return Delay(ctx, backoff)
 }
 
-// scheduleFlush schedules a one-shot flush after the configured interval.
+func (d *Dispatcher) persistBuffer() {
+	err := d.storageMutex.RunAtomic(func() error {
+		return d.storage.Save(d.buffer.ToSlice())
+	})
+	if err == nil {
+		return
+	}
+	var disposed *MutexDisposedError
+	if errors.As(err, &disposed) {
+		return
+	}
+	var quota *StorageQuotaExceededError
+	if errors.As(err, &quota) {
+		d.logger.Warn(quota.Error())
+		return
+	}
+	d.logger.Error("Failed to persist events to storage")
+}
+
+func (d *Dispatcher) requeueBatch(batch []Event) {
+	merged := append(append([]Event{}, batch...), d.buffer.ToSlice()...)
+	d.buffer.FromSlice(merged)
+	d.persistBuffer()
+}
+
 func (d *Dispatcher) scheduleFlush() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.timerMu.Lock()
+	defer d.timerMu.Unlock()
 
-	if d.disposed || d.timer != nil {
+	if d.isDisposed() || d.timer != nil {
 		return
 	}
 
 	d.timer = time.AfterFunc(d.config.FlushInterval, func() {
-		d.mu.Lock()
+		d.timerMu.Lock()
 		d.timer = nil
-		d.mu.Unlock()
-		d.Flush()
+		d.timerMu.Unlock()
+		_ = d.Flush()
 	})
 }
 
 func (d *Dispatcher) stopTimer() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.timerMu.Lock()
+	defer d.timerMu.Unlock()
 
 	if d.timer != nil {
 		d.timer.Stop()
@@ -284,41 +303,55 @@ func (d *Dispatcher) stopTimer() {
 	}
 }
 
-// logStorageError logs storage errors, using warn level for StorageQuotaExceededError.
-func (d *Dispatcher) logStorageError(message string, err error, extra map[string]any) {
-	args := map[string]any{"error": err.Error()}
-	for k, v := range extra {
-		args[k] = v
-	}
-	var quotaErr *StorageQuotaExceededError
-	if errors.As(err, &quotaErr) {
-		d.loggerAdapter.Warn(message, args)
-	} else {
-		d.loggerAdapter.Error(message, args)
-	}
+func (d *Dispatcher) isDisposed() bool {
+	d.disposedMu.Lock()
+	defer d.disposedMu.Unlock()
+	return d.disposed
 }
 
-// calculateBackoff computes exponential backoff with jitter.
-// Formula: (2^attempt seconds) + random jitter, capped at 30s.
-// Example progression: 1s, 2s, 4s, 8s, 16s, 30s (capped).
-func (d *Dispatcher) calculateBackoff(attempt int) time.Duration {
-	// Exponential backoff: 2^attempt seconds
-	backoff := time.Duration(1<<attempt) * time.Second
-	if backoff > maxBackoffDuration {
-		backoff = maxBackoffDuration
+// Restore loads persisted events, applies the buffer limit, and schedules a
+// flush when events were recovered.
+func (d *Dispatcher) Restore() error {
+	d.disposedMu.Lock()
+	d.disposed = false
+	d.disposedMu.Unlock()
+	d.flushMutex.Reset()
+	d.storageMutex.Reset()
+	d.resetRetryContext()
+
+	events, err := d.storage.Load()
+	if err != nil {
+		d.logger.Error("Failed to restore events from storage")
+		return err
 	}
-	// Add random jitter (0-1000ms) to prevent thundering herd
-	jitter := time.Duration(rand.Intn(maxJitterMs)) * time.Millisecond
-	return backoff + jitter
+
+	d.buffer.FromSlice(events)
+
+	if d.buffer.Size() > 0 {
+		d.scheduleFlush()
+	}
+	return nil
 }
 
-// delay waits for the given duration or until context is cancelled.
-// Returns true if the delay completed, false if cancelled.
-func (d *Dispatcher) delay(ctx context.Context, duration time.Duration) bool {
-	select {
-	case <-time.After(duration):
-		return true
-	case <-ctx.Done():
-		return false
+// Dispose aborts retries, stops timers, clears the buffer, releases the mutexes
+// and closes storage.
+func (d *Dispatcher) Dispose() {
+	d.disposedMu.Lock()
+	d.disposed = true
+	d.disposedMu.Unlock()
+
+	d.retryMu.Lock()
+	if d.retryCancel != nil {
+		d.retryCancel()
+	}
+	d.retryMu.Unlock()
+
+	d.stopTimer()
+	d.buffer.Clear()
+	d.flushMutex.Release()
+	d.storageMutex.Release()
+
+	if err := d.storage.Close(); err != nil {
+		d.logger.Error("failed to close storage adapter")
 	}
 }

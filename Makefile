@@ -1,6 +1,6 @@
 GO := go
 
-.PHONY: test test-cover fmt lint clean build check release-test release help
+.PHONY: test test-cover test-cover-check fmt lint clean build check release-test release help
 
 # Testing
 test:
@@ -10,6 +10,18 @@ test:
 test-cover:
 	@echo "Running tests with coverage..."
 	$(GO) test -cover ./...
+
+test-cover-check:
+	@echo "Running tests with coverage gate (100%)..."
+	$(GO) test -race -coverprofile=coverage.out -covermode=atomic ./... > /dev/null
+	@total=$$($(GO) tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/,"",$$3); print $$3}'); \
+	if [ "$$total" != "100.0" ]; then \
+		echo "Coverage is $$total%, required 100%"; \
+		$(GO) tool cover -func=coverage.out | awk '$$3 != "100.0%"'; \
+		exit 1; \
+	fi; \
+	echo "Coverage is 100%"
+	@rm -f coverage.out
 
 # Code quality
 fmt:
@@ -28,6 +40,11 @@ lint:
 	@echo "Running linter..."
 	$(GO) vet ./...
 	@if command -v golangci-lint >/dev/null 2>&1; then \
+		if ! golangci-lint version 2>&1 | grep -q 'version 2\.'; then \
+			echo "golangci-lint v2 is required. Install it with:"; \
+			echo "  go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2"; \
+			exit 1; \
+		fi; \
 		echo "Running golangci-lint..."; \
 		golangci-lint run; \
 	else \
@@ -40,7 +57,7 @@ build:
 	$(GO) build ./...
 
 # CI checks (same as GitHub Actions)
-check: fmt-check lint test build
+check: fmt-check lint test build test-cover-check
 	@echo "All checks passed!"
 
 # Release management

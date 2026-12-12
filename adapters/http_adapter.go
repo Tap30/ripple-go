@@ -8,27 +8,23 @@ type HTTPResponse struct {
 	Data   any
 }
 
+// HTTPAdapterContext carries everything an adapter needs to perform a request.
+type HTTPAdapterContext struct {
+	// Endpoint is the API endpoint URL.
+	Endpoint string
+	// Events are the events to send.
+	Events []Event
+	// Headers are the HTTP headers to include, including the API key.
+	Headers map[string]string
+	// APIKeyHeader is the header name used for the API key.
+	APIKeyHeader string
+}
+
 // HTTPAdapter is an interface for HTTP communication.
 // Implement this interface to use custom HTTP clients.
 type HTTPAdapter interface {
-	// Send events to the specified endpoint without context.
+	// Send sends events to the configured endpoint.
 	//
-	// Parameters:
-	//   - endpoint: The API endpoint URL
-	//   - events: Array of events to send
-	//   - headers: HTTP headers including API key
-	//
-	// Returns HTTP response or error.
-	Send(endpoint string, events []Event, headers map[string]string) (*HTTPResponse, error)
-
-	// SendWithContext sends events to the specified endpoint with context support.
-	//
-	// Parameters:
-	//   - ctx: Context for timeout/cancellation
-	//   - endpoint: The API endpoint URL
-	//   - events: Array of events to send
-	//   - headers: HTTP headers including API key
-	//
-	// Returns HTTP response or error.
-	SendWithContext(ctx context.Context, endpoint string, events []Event, headers map[string]string) (*HTTPResponse, error)
+	// The context controls cancellation (e.g. on dispose).
+	Send(ctx context.Context, req HTTPAdapterContext) (*HTTPResponse, error)
 }

@@ -1,59 +1,103 @@
 package adapters
 
 import (
+	"bytes"
+	"log"
+	"strings"
 	"testing"
 )
 
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	buffer := &bytes.Buffer{}
+	flags := log.Flags()
+	prefix := log.Prefix()
+	output := log.Writer()
+	log.SetOutput(buffer)
+	t.Cleanup(func() {
+		log.SetOutput(output)
+		log.SetFlags(flags)
+		log.SetPrefix(prefix)
+	})
+	return buffer
+}
+
 func TestPrintLoggerAdapter(t *testing.T) {
-	t.Run("should create logger with debug level", func(t *testing.T) {
-		logger := NewPrintLoggerAdapter(LogLevelDebug)
-		if logger.level != LogLevelDebug {
-			t.Errorf("expected debug level, got %s", logger.level)
+	t.Run("should log at or above the configured level", func(t *testing.T) {
+		buffer := captureLog(t)
+		logger := NewPrintLoggerAdapter(LogLevelWarn)
+		logger.Debug("debug")
+		logger.Info("info")
+		logger.Warn("warn")
+		logger.Error("error")
+
+		output := buffer.String()
+		if strings.Contains(output, "debug") || strings.Contains(output, "info") {
+			t.Fatalf("unexpected lower-level logs: %q", output)
+		}
+		if !strings.Contains(output, "warn") || !strings.Contains(output, "error") {
+			t.Fatalf("expected warn and error logs: %q", output)
 		}
 	})
 
-	t.Run("should log debug messages when level is debug", func(t *testing.T) {
+	t.Run("should log everything at debug level", func(t *testing.T) {
+		buffer := captureLog(t)
 		logger := NewPrintLoggerAdapter(LogLevelDebug)
-		logger.Debug("debug message %s", "test")
-		// If we reach here without panic, the test passes
+		logger.Debug("debug")
+		logger.Info("info")
+		if !strings.Contains(buffer.String(), "debug") || !strings.Contains(buffer.String(), "info") {
+			t.Fatalf("unexpected output %q", buffer.String())
+		}
 	})
 
-	t.Run("should log info messages when level is debug", func(t *testing.T) {
-		logger := NewPrintLoggerAdapter(LogLevelDebug)
-		logger.Info("info message %s", "test")
-		// If we reach here without panic, the test passes
-	})
-
-	t.Run("should log warn messages when level is debug", func(t *testing.T) {
-		logger := NewPrintLoggerAdapter(LogLevelDebug)
-		logger.Warn("warn message %s", "test")
-		// If we reach here without panic, the test passes
-	})
-
-	t.Run("should log error messages when level is debug", func(t *testing.T) {
-		logger := NewPrintLoggerAdapter(LogLevelDebug)
-		logger.Error("error message %s", "test")
-		// If we reach here without panic, the test passes
-	})
-
-	t.Run("should respect log levels", func(t *testing.T) {
-		// Test that higher level loggers don't log lower level messages
-		logger := NewPrintLoggerAdapter(LogLevelError)
-
-		// These should not cause any issues (they just won't output)
-		logger.Debug("debug message")
-		logger.Info("info message")
-		logger.Warn("warn message")
-		logger.Error("error message")
-	})
-
-	t.Run("should handle none level", func(t *testing.T) {
+	t.Run("should not log when level is none", func(t *testing.T) {
+		buffer := captureLog(t)
 		logger := NewPrintLoggerAdapter(LogLevelNone)
+		logger.Debug("d")
+		logger.Info("i")
+		logger.Warn("w")
+		logger.Error("e")
+		if buffer.String() != "" {
+			t.Fatalf("expected no output, got %q", buffer.String())
+		}
+	})
 
-		// None of these should output anything
-		logger.Debug("debug message")
-		logger.Info("info message")
-		logger.Warn("warn message")
-		logger.Error("error message")
+	t.Run("should default unknown levels to warn", func(t *testing.T) {
+		buffer := captureLog(t)
+		logger := NewPrintLoggerAdapter(LogLevel("weird"))
+		logger.Info("info")
+		logger.Warn("warn")
+		if strings.Contains(buffer.String(), "info") || !strings.Contains(buffer.String(), "warn") {
+			t.Fatalf("unexpected output %q", buffer.String())
+		}
+	})
+
+	t.Run("should format without arguments", func(t *testing.T) {
+		buffer := captureLog(t)
+		logger := NewPrintLoggerAdapter(LogLevelInfo)
+		logger.Info("plain")
+		if !strings.Contains(buffer.String(), "plain") {
+			t.Fatalf("unexpected output %q", buffer.String())
+		}
+	})
+
+	t.Run("should format a single string argument", func(t *testing.T) {
+		buffer := captureLog(t)
+		logger := NewPrintLoggerAdapter(LogLevelInfo)
+		logger.Info("message", "detail")
+		if !strings.Contains(buffer.String(), "message detail") {
+			t.Fatalf("unexpected output %q", buffer.String())
+		}
+	})
+
+	t.Run("should format verbs and multiple arguments", func(t *testing.T) {
+		buffer := captureLog(t)
+		logger := NewPrintLoggerAdapter(LogLevelInfo)
+		logger.Info("value %d", 1)
+		logger.Info("values", 1, 2)
+		output := buffer.String()
+		if !strings.Contains(output, "value 1") || !strings.Contains(output, "values 1 2") {
+			t.Fatalf("unexpected output %q", output)
+		}
 	})
 }

@@ -5,58 +5,55 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 )
 
-// NetHTTPAdapter is the standard HTTP adapter implementation using net/http package.
+// NetHTTPAdapter is the built-in HTTP adapter using net/http.
 type NetHTTPAdapter struct {
 	client *http.Client
 }
 
-// Ensure NetHTTPAdapter implements HTTPAdapter interface
 var _ HTTPAdapter = (*NetHTTPAdapter)(nil)
 
-// NewNetHTTPAdapter creates a new NetHTTPAdapter instance.
-func NewNetHTTPAdapter() HTTPAdapter {
-	return &NetHTTPAdapter{
-		client: &http.Client{},
-	}
+// NewNetHTTPAdapter creates the built-in HTTP adapter.
+func NewNetHTTPAdapter() *NetHTTPAdapter {
+	return &NetHTTPAdapter{client: &http.Client{}}
 }
 
-// Send sends events to the specified endpoint with the given headers.
-func (h *NetHTTPAdapter) Send(endpoint string, events []Event, headers map[string]string) (*HTTPResponse, error) {
-	return h.SendWithContext(context.Background(), endpoint, events, headers)
+// NewNetHTTPAdapterWithClient creates an HTTP adapter using a custom http.Client.
+func NewNetHTTPAdapterWithClient(client *http.Client) *NetHTTPAdapter {
+	if client == nil {
+		client = &http.Client{}
+	}
+	return &NetHTTPAdapter{client: client}
 }
 
-// SendWithContext sends events to the specified endpoint with context support.
-func (h *NetHTTPAdapter) SendWithContext(ctx context.Context, endpoint string, events []Event, headers map[string]string) (*HTTPResponse, error) {
-	payload := map[string]any{
-		"events": events,
-	}
-
-	jsonData, err := json.Marshal(payload)
+// Send posts the events to the request endpoint.
+func (h *NetHTTPAdapter) Send(ctx context.Context, req HTTPAdapterContext) (*HTTPResponse, error) {
+	body, err := json.Marshal(map[string]any{"events": req.Events})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal events: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewBuffer(jsonData))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, req.Endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-
-	req.Header.Set("Content-Type", "application/json")
-	for key, value := range headers {
-		req.Header.Set(key, value)
+	for key, value := range req.Headers {
+		httpReq.Header.Set(key, value)
+	}
+	if httpReq.Header.Get("Content-Type") == "" {
+		httpReq.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := h.client.Do(req)
+	resp, err := h.client.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	return &HTTPResponse{
-		Status: resp.StatusCode,
-		Data:   nil,
-	}, nil
+	data, _ := io.ReadAll(resp.Body)
+
+	return &HTTPResponse{Status: resp.StatusCode, Data: data}, nil
 }

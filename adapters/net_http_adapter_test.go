@@ -1,90 +1,94 @@
 package adapters
 
 import (
+	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 )
 
-func TestNetHTTPAdapter_Send(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" {
-			t.Errorf("expected POST, got %s", r.Method)
+func TestNetHTTPAdapter(t *testing.T) {
+	t.Run("should post events with headers and decode the status", func(t *testing.T) {
+		var body []byte
+		var headers http.Header
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ = io.ReadAll(r.Body)
+			headers = r.Header.Clone()
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer server.Close()
+
+		client := NewNetHTTPAdapter()
+		response, err := client.Send(context.Background(), HTTPAdapterContext{
+			Endpoint:     server.URL,
+			Events:       []Event{{Name: "e1"}},
+			Headers:      map[string]string{"X-API-Key": "secret"},
+			APIKeyHeader: "X-API-Key",
+		})
+		if err != nil {
+			t.Fatalf("send: %v", err)
 		}
-		if r.Header.Get("Content-Type") != "application/json" {
-			t.Error("expected Content-Type: application/json")
+		if response.Status != http.StatusAccepted {
+			t.Fatalf("unexpected status %d", response.Status)
 		}
-		if r.Header.Get("Authorization") != "Bearer test-key" {
-			t.Error("expected Authorization header")
+		if headers.Get("X-API-Key") != "secret" || headers.Get("Content-Type") != "application/json" {
+			t.Fatalf("unexpected headers %v", headers)
 		}
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"success":true}`))
-	}))
-	defer server.Close()
 
-	adapter := NewNetHTTPAdapter()
-	events := []Event{{Name: "test"}}
-	headers := map[string]string{"Authorization": "Bearer test-key"}
+		var payload struct {
+			Events []Event `json:"events"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(payload.Events) != 1 || payload.Events[0].Name != "e1" {
+			t.Fatalf("unexpected payload %s", body)
+		}
+	})
 
-	resp, err := adapter.Send(server.URL, events, headers)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.Status != 200 {
-		t.Fatal("expected successful response")
-	}
-}
+	t.Run("should use a custom http client", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
 
-func TestNetHTTPAdapter_SendError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
+		client := NewNetHTTPAdapterWithClient(server.Client())
+		if _, err := client.Send(context.Background(), HTTPAdapterContext{Endpoint: server.URL}); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+	})
 
-	adapter := NewNetHTTPAdapter()
-	events := []Event{{Name: "test"}}
+	t.Run("should fall back to a default client when nil is given", func(t *testing.T) {
+		client := NewNetHTTPAdapterWithClient(nil)
+		if client.client == nil {
+			t.Fatal("expected default client")
+		}
+	})
 
-	resp, err := adapter.Send(server.URL, events, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.Status < 400 {
-		t.Fatal("expected error response")
-	}
-	if resp.Status != 500 {
-		t.Fatalf("expected status 500, got %d", resp.Status)
-	}
-}
+	t.Run("should return an error on invalid requests", func(t *testing.T) {
+		client := NewNetHTTPAdapter()
+		if _, err := client.Send(context.Background(), HTTPAdapterContext{Endpoint: "http://[::1"}); err == nil {
+			t.Fatal("expected error")
+		}
+	})
 
-func TestNetHTTPAdapter_SendInvalidURL(t *testing.T) {
-	adapter := NewNetHTTPAdapter()
-	events := []Event{{Name: "test"}}
+	t.Run("should return an error when the request fails", func(t *testing.T) {
+		client := NewNetHTTPAdapter()
+		if _, err := client.Send(context.Background(), HTTPAdapterContext{Endpoint: "https://127.0.0.1:1"}); err == nil {
+			t.Fatal("expected error")
+		}
+	})
 
-	_, err := adapter.Send("http://invalid-url-that-does-not-exist-12345.com", events, nil)
-	if err == nil {
-		t.Fatal("expected error for invalid URL")
-	}
-}
-
-func TestNetHTTPAdapter_SendMarshalError(t *testing.T) {
-	adapter := NewNetHTTPAdapter()
-	events := []Event{{
-		Name:    "test",
-		Payload: map[string]any{"invalid": make(chan int)},
-	}}
-
-	_, err := adapter.Send("http://test.com", events, nil)
-	if err == nil {
-		t.Fatal("expected error for unmarshalable data")
-	}
-}
-
-func TestNetHTTPAdapter_SendInvalidMethod(t *testing.T) {
-	adapter := NewNetHTTPAdapter()
-	events := []Event{{Name: "test"}}
-
-	_, err := adapter.Send("ht!tp://invalid", events, nil)
-	if err == nil {
-		t.Fatal("expected error for invalid URL")
-	}
+	t.Run("should return an error when marshaling fails", func(t *testing.T) {
+		client := NewNetHTTPAdapter()
+		if _, err := client.Send(context.Background(), HTTPAdapterContext{
+			Endpoint: "https://example.com",
+			Events:   []Event{{Payload: map[string]any{"bad": make(chan int)}}},
+		}); err == nil {
+			t.Fatal("expected error")
+		}
+	})
 }
